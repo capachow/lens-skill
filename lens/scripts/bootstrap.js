@@ -909,7 +909,7 @@ export function commitDirtyCanonicalFiles() {
     } catch (resetErr) {}
   }
 
-  const trackedLocal = runLensGit(['ls-files', '--', 'TRACE.txt', 'SCOPE.json'], { timeout: 5000 })
+  const trackedLocal = runLensGit(['ls-files', '-i', '-c', '--exclude-from=.gitignore'], { timeout: 5000 })
     .split(/\r?\n/)
     .map(s => s.trim())
     .filter(Boolean);
