@@ -398,6 +398,20 @@ function extractJobsFromValue(val, outJobs, seenKeys) {
   }
 }
 
+function parseCronColumn(raw, fallbackKey) {
+  if (typeof raw !== 'string') {
+    return raw && typeof raw === 'object' ? raw : undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = parseJsonLoose(trimmed);
+    return parsed && typeof parsed === 'object' ? parsed : { [fallbackKey]: trimmed };
+  } catch (e) {
+    return { [fallbackKey]: trimmed };
+  }
+}
+
 export function readOpenClawCronJobs(homeDir = HOME_DIR, openclawConfig = null) {
   const jobs = [];
   const seenKeys = new Set();
@@ -507,40 +521,12 @@ export function readOpenClawCronJobs(homeDir = HOME_DIR, openclawConfig = null) 
                 }
               } catch (e) {}
             } else if (isCronTable && (row.name || row.job_id || row.id) && (row.schedule || row.schedule_json || row.payload || row.payload_json)) {
-              const rawSched = row.schedule ?? row.schedule_json;
-              const rawPayload = row.payload ?? row.payload_json;
-              let scheduleObj = rawSched;
-              if (typeof rawSched === 'string') {
-                const trimmedSched = rawSched.trim();
-                if (trimmedSched) {
-                  try {
-                    scheduleObj = parseJsonLoose(trimmedSched);
-                  } catch (e) {
-                    scheduleObj = { expr: trimmedSched };
-                  }
-                } else {
-                  scheduleObj = undefined;
-                }
-              }
-              let payloadObj = rawPayload;
-              if (typeof rawPayload === 'string') {
-                const trimmedPayload = rawPayload.trim();
-                if (trimmedPayload) {
-                  try {
-                    payloadObj = parseJsonLoose(trimmedPayload);
-                  } catch (e) {
-                    payloadObj = { text: trimmedPayload };
-                  }
-                } else {
-                  payloadObj = undefined;
-                }
-              }
               const merged = {
                 id: row.id || row.job_id,
                 name: row.name,
                 enabled: rowEnabled,
-                schedule: scheduleObj && typeof scheduleObj === 'object' ? scheduleObj : undefined,
-                payload: payloadObj && typeof payloadObj === 'object' ? payloadObj : undefined
+                schedule: parseCronColumn(row.schedule ?? row.schedule_json, 'expr'),
+                payload: parseCronColumn(row.payload ?? row.payload_json, 'text')
               };
               extractJobsFromValue(merged, targetJobs, targetSeen);
               extractJobsFromValue(merged, allJobs, allSeenKeys);
@@ -753,31 +739,21 @@ let cachedGitIdentityArgs = undefined;
 
 function getGitIdentityArgs() {
   if (cachedGitIdentityArgs !== undefined) return cachedGitIdentityArgs;
-  let hasName = false;
-  let hasEmail = false;
-  try {
-    hasName = Boolean(
-      execFileSync('git', ['config', 'user.name'], {
-        cwd: LENS_DIR,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 3000
-      }).trim()
-    );
-  } catch (e) {}
-  try {
-    hasEmail = Boolean(
-      execFileSync('git', ['config', 'user.email'], {
-        cwd: LENS_DIR,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 3000
-      }).trim()
-    );
-  } catch (e) {}
   const args = [];
-  if (!hasName) args.push('-c', 'user.name=LENS');
-  if (!hasEmail) args.push('-c', 'user.email=lens@localhost');
+  for (const [key, fallback] of [['user.name', 'LENS'], ['user.email', 'lens@localhost']]) {
+    let configured = false;
+    try {
+      configured = Boolean(
+        execFileSync('git', ['config', key], {
+          cwd: LENS_DIR,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 3000
+        }).trim()
+      );
+    } catch (e) {}
+    if (!configured) args.push('-c', `${key}=${fallback}`);
+  }
   cachedGitIdentityArgs = args;
   return cachedGitIdentityArgs;
 }

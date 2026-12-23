@@ -1243,36 +1243,36 @@ function collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, 
       }
     }
 
-    for (const { convId, targetPath } of recentConversations) {
-      forEachJsonlLine(targetPath, line => {
-        if (
-          !line.includes('conversationId') &&
-          !line.includes('conversation_id') &&
-          !line.includes('invoke_subagent') &&
-          !line.includes('run_workflow')
-        ) {
-          return true;
-        }
-        const matches = line.matchAll(/\\?"(?:conversationId|conversation_id|childConversationId|subagentConversationId)\\?"\s*:\s*\\?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\?"/gi);
-        for (const m of matches) {
-          const childId = m[1];
-          if (childId && childId !== convId && recentConvIdSet.has(childId)) {
-            subagentConvIds.add(childId);
-          }
-        }
-        return true;
-      });
-    }
+    const needsChildScan = recentConvIdSet.size > 1;
+    const collectedByConv = [];
 
     for (const { convId, targetPath, mtimeMs } of recentConversations) {
-      if (subagentConvIds.has(convId) || nonHumanSidecarConvIds.has(convId)) continue;
+      let skipUserInput = subagentConvIds.has(convId) || nonHumanSidecarConvIds.has(convId);
+      if (skipUserInput && !needsChildScan) continue;
 
       const isInterviewSidecar = interviewSidecarConvIds.has(convId);
       const dropPositiveSteps = sendMessageStepPositiveConvIds.has(convId);
+      const convMessages = [];
       let seenFirstUserInput = false;
 
       forEachJsonlLine(targetPath, line => {
-        if (!line.trim()) return true;
+        if (
+          needsChildScan &&
+          (line.includes('conversationId') || line.includes('conversation_id') || line.includes('ConversationId'))
+        ) {
+          const matches = line.matchAll(/\\?"(?:conversationId|conversation_id|childConversationId|subagentConversationId)\\?"\s*:\s*\\?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\?"/gi);
+          for (const m of matches) {
+            const childId = m[1];
+            if (childId && childId !== convId && recentConvIdSet.has(childId)) {
+              subagentConvIds.add(childId);
+            }
+          }
+        }
+
+        if (skipUserInput || !line.includes('USER_EXPLICIT')) {
+          return !(skipUserInput && !needsChildScan);
+        }
+
         try {
           const entry = JSON.parse(line);
           if (entry.source === 'USER_EXPLICIT' && entry.type === 'USER_INPUT' && typeof entry.content === 'string') {
@@ -1297,7 +1297,9 @@ function collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, 
                   /^\s*\[(?:Message|Swarm\b|Board\b|Subagent\b|Workflow\b)/i.test(raw)
                 )
               ) {
-                return false;
+                skipUserInput = true;
+                convMessages.length = 0;
+                return needsChildScan;
               }
             }
 
@@ -1312,13 +1314,23 @@ function collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, 
             if (now - ts <= TWENTY_FOUR_HOURS) {
               const cleaned = cleanUserText(entry.content, subjectNames, automationMeta, anonymized);
               if (cleaned) {
-                messages.push({ timestamp: ts, text: cleaned });
+                convMessages.push({ timestamp: ts, text: cleaned });
               }
             }
           }
         } catch (e) {}
         return true;
       });
+
+      if (!skipUserInput && convMessages.length > 0) {
+        collectedByConv.push({ convId, convMessages });
+      }
+    }
+
+    for (const { convId, convMessages } of collectedByConv) {
+      if (!subagentConvIds.has(convId)) {
+        messages.push(...convMessages);
+      }
     }
   }
 
@@ -1915,21 +1927,16 @@ function collectCodexMessages(homeDir, now, subjectNames, automationMeta, anonym
 
   const { codexNonHumanThreadIds } = automationMeta;
   const rolloutByThreadId = new Map();
-  for (const fp of allRolloutFiles) {
-    const idMatch = path.basename(fp).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
-    if (idMatch) rolloutByThreadId.set(idMatch[1], fp);
+  const rolloutEntries = [];
+  for (const filePath of allRolloutFiles) {
+    const idMatch = path.basename(filePath).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
+    const threadId = idMatch ? idMatch[1] : '';
+    if (threadId) rolloutByThreadId.set(threadId, filePath);
+    rolloutEntries.push({ filePath, threadId });
   }
 
-  for (const filePath of allRolloutFiles) {
-    const baseName = path.basename(filePath);
-    let matchedBlockedThread = false;
-    for (const blockedId of codexNonHumanThreadIds) {
-      if (blockedId && baseName.includes(blockedId)) {
-        matchedBlockedThread = true;
-        break;
-      }
-    }
-    if (matchedBlockedThread) continue;
+  for (const { filePath, threadId } of rolloutEntries) {
+    if (threadId && codexNonHumanThreadIds.has(threadId)) continue;
 
     const stats = statIfAccessible(filePath);
     if (!stats) continue;
