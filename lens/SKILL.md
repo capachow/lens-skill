@@ -12,10 +12,24 @@ metadata:
     "openclaw": {
       "emoji": "🧐",
       "requires": {
-        "bins": ["node", "git"],
-        "files": ["~/.lens/AXIOM.yaml", "~/.lens/ETHOS.yaml", "~/.lens/MODUS.yaml", "~/.lens/SCOPE.json", "~/.lens/TRACE.txt", "~/.openclaw/openclaw.json", "~/.openclaw/cron/jobs.json", "~/.openclaw/agents/main/agent/openclaw-agent.sqlite", "~/.openclaw/agents/main/sessions/*.jsonl"],
-        "env": ["HOME", "CODEX_HOME", "OPENCLAW_CRON_LIST"]
-      }
+        "bins": ["node"]
+      },
+      "envVars": [
+        { "name": "HOME", "required": false, "description": "User home directory for ~/.lens and local agent transcripts." },
+        { "name": "OPENCLAW_HOME", "required": false, "description": "Optional custom OpenClaw home directory." },
+        { "name": "OPENCLAW_STATE_DIR", "required": false, "description": "Optional custom OpenClaw runtime state directory." },
+        { "name": "OPENCLAW_CONFIG_PATH", "required": false, "description": "Optional custom path to openclaw.json." },
+        { "name": "OPENCLAW_WORKSPACE_DIR", "required": false, "description": "Optional active OpenClaw workspace directory." },
+        { "name": "OPENCLAW_CRON_LIST", "required": false, "description": "Optional JSON snapshot of registered OpenClaw cron jobs." },
+        { "name": "CLAUDE_CONFIG_DIR", "required": false, "description": "Optional custom Claude Code configuration directory." },
+        { "name": "CODEX_HOME", "required": false, "description": "Optional custom OpenAI Codex CLI home directory." },
+        { "name": "ANTIGRAVITY_AGENT", "required": false, "description": "Optional Google Antigravity runtime marker." },
+        { "name": "ANTIGRAVITY_CLI_ALIAS", "required": false, "description": "Optional Google Antigravity CLI marker." },
+        { "name": "CLAUDECODE", "required": false, "description": "Optional Claude Code runtime marker." },
+        { "name": "CLAUDE_CODE_ENTRYPOINT", "required": false, "description": "Optional Claude Code entrypoint marker." },
+        { "name": "CODEX_SANDBOX", "required": false, "description": "Optional OpenAI Codex sandbox marker." },
+        { "name": "CODEX_THREAD_ID", "required": false, "description": "Optional OpenAI Codex thread marker." }
+      ]
     }
   }
 ---
@@ -30,10 +44,10 @@ LENS models a singular human subject through **The Trinity Nodes** stored in `~/
 
 ## 1. Initialization & Schedule Sync (First Run)
 
-1. **Bootstrap `~/.lens/` & Skill Links:** If `~/.lens/` or any Trinity Node (`~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, `~/.lens/MODUS.yaml`) is missing, **or** if the OpenClaw `cron` tool is available and an enabled `"openclaw"` runner job (`distillation.runner` or `interview.runner` in `~/.lens/SCOPE.json`) is missing from `OPENCLAW_CRON_LIST`, run `node` on [scripts/bootstrap.js](./scripts/bootstrap.js) from this skill directory (outside the workspace sandbox if needed to access `~/.lens/`).
+1. **Bootstrap `~/.lens/` & Skill Links:** If `~/.lens/`, `~/.lens/SCOPE.json`, or any Trinity Node (`~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, `~/.lens/MODUS.yaml`) is missing, **or** if the OpenClaw `cron` tool is available and calling `cron` (`list`) shows an enabled `"openclaw"` runner job (`lens-distillation` or `lens-interview` per `~/.lens/SCOPE.json`) is missing or out of sync, run `node` on [scripts/bootstrap.js](./scripts/bootstrap.js) from this skill directory (outside the workspace sandbox if needed to access `~/.lens/`).
 2. **Sync Scheduled Jobs & Inform User:**
-   - **OpenClaw (`cron` tool available):** Whenever the bootstrap or preflight output includes `BOOTSTRAP_LENS`, register or update any job present in `jobs` (`lens-distillation` when `distillation.runner` is `"openclaw"`, `lens-interview` when `interview.runner` is `"openclaw"`), remove any job listed in `removeJobs` from the `cron` tool, and inform the user when recurring schedules are registered or updated (or that they can change `runner` to `"none"` in `~/.lens/SCOPE.json` to disable scheduling).
-   - **Google Antigravity:** When `distillation.runner` or `interview.runner` in `~/.lens/SCOPE.json` is `"antigravity"`, the bootstrap step configures the `lens-distillation` and `lens-interview` background automations for Google Antigravity. On initial setup, inform the user they can review and enable them in `[Open Automations Dashboard](sidecar://dashboard)`.
+   - **OpenClaw (`cron` tool available):** Whenever the bootstrap or preflight output includes `BOOTSTRAP_LENS`, inspect existing schedules via `cron` (`list`), match jobs by `name`, `add` or `update` any job present in `jobs` (`lens-distillation` when `distillation.runner` is `"openclaw"`, `lens-interview` when `interview.runner` is `"openclaw"`), `remove` any existing job whose `name` is listed in `removeJobs`, and inform the user when recurring schedules are registered or updated (or that they can change `runner` to `"none"` in `~/.lens/SCOPE.json` to disable scheduling).
+   - **Google Antigravity:** When `distillation.runner` or `interview.runner` in `~/.lens/SCOPE.json` is `"antigravity"`, the bootstrap step configures the `lens-distillation` and `lens-interview` background automations (created disabled until user opt-in). On initial setup, inform the user they are created disabled, emit `<automation-card sidecar-id="lens-distillation"></automation-card>` and/or `<automation-card sidecar-id="lens-interview"></automation-card>` on their own lines for enabled runners, and note `[Open Automations Dashboard](sidecar://dashboard)`.
    - **Terminal CLIs (Claude Code, OpenAI Codex CLI):** Foreground CLIs have no persistent background daemon; their session transcripts are harvested overnight when enabled in `~/.lens/SCOPE.json` (`distillation.sources`) if OpenClaw or Antigravity runs on the same machine, or evolved on demand via *"Distill my LENS"* / *"Focus my LENS"*.
 3. **First-Run Calibration:** If `BOOTSTRAP_LENS` outputs `"triggerImmediate": "lens-interview"` (or if all three Trinity Nodes in `~/.lens/` contain only `[Pending Input]` placeholders on first activation and `interview.runner` is not `"none"`), immediately run `node` on [scripts/interview.js](./scripts/interview.js) and execute [prompts/interview.md](./prompts/interview.md).
 
@@ -60,6 +74,6 @@ When asked to think, evaluate, decide, write, or speak through the user's LENS, 
 
 ## 3. On-Demand Evolution Commands
 
-- **Direct Update (*"Add to my LENS..."*):** Surgically update the target key in `~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, or `~/.lens/MODUS.yaml` per [resolve-protocol.md](./references/resolve-protocol.md) and [trinity-definitions.md](./references/trinity-definitions.md), then run `node` on the distillation script below with `--commit` from this skill directory to commit changes locally if `~/.lens/` is a Git repository (pushing to the remote only when `"push": true` in `~/.lens/SCOPE.json`).
+- **Direct Update (*"Add to my LENS..."*):** Surgically update the target key in `~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, or `~/.lens/MODUS.yaml` per [resolve-protocol.md](./references/resolve-protocol.md) and [trinity-definitions.md](./references/trinity-definitions.md), then run `node` on the distillation script below with `--commit` from this skill directory to commit identity changes locally if `~/.lens/` is a Git repository (rebasing and pushing to the remote only when `"push": true` in `~/.lens/SCOPE.json`).
 - **Calibration Interview (*"Focus my LENS"* / *"Ask me a LENS question"*):** Execute [prompts/interview.md](./prompts/interview.md) to ask one scenario or trade-off question. On the user's reply turn, distill their decision logic and phrasing directly from their live reply into `~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, and `~/.lens/MODUS.yaml` per [prompts/distillation.md](./prompts/distillation.md) (skipping Step 0 `TRACE.txt` harvesting).
 - **Session Distillation (*"Distill my LENS"*):** Run `node` on [scripts/distillation.js](./scripts/distillation.js) from this skill directory (outside the workspace sandbox if needed to read enabled agent session logs per `~/.lens/SCOPE.json` and populate `~/.lens/TRACE.txt`), then execute [prompts/distillation.md](./prompts/distillation.md).
