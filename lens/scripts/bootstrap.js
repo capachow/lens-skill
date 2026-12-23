@@ -15,6 +15,13 @@ export const LENS_DIR = path.join(HOME_DIR, '.lens');
 export const DEFAULT_SOURCES = ['antigravity', 'claude', 'codex', 'openclaw'];
 export const VALID_RUNNERS = ['antigravity', 'claude', 'codex', 'openclaw', 'none'];
 export const VALID_PHASES = ['onboarding', 'stabilizing', 'habitual'];
+export const CANONICAL_LENS_FILES = [
+  'AXIOM.yaml',
+  'ETHOS.yaml',
+  'MODUS.yaml',
+  'README.md',
+  '.gitignore'
+];
 export const CANONICAL_GITIGNORE_LINES = [
   '*',
   '!.gitignore',
@@ -24,13 +31,10 @@ export const CANONICAL_GITIGNORE_LINES = [
   '!README.md'
 ];
 
-const GIT_ENV = {
-  ...process.env,
-  GIT_TERMINAL_PROMPT: '0',
-  GCM_INTERACTIVE: 'never'
-};
+const CONFLICT_MARKER_REGEX = /^(?:<{7}|={7}|>{7})(?: |$)/m;
 
 let cachedSqlite = undefined;
+let cachedTemplatePendingCount = undefined;
 
 export function loadSqlite() {
   if (cachedSqlite !== undefined) return cachedSqlite;
@@ -58,6 +62,26 @@ export function statIfAccessible(targetPath) {
   }
 }
 
+export function isDirOrSymlinkDir(parentDir, dirent) {
+  if (!dirent) return false;
+  if (dirent.isDirectory()) return true;
+  if (dirent.isSymbolicLink()) {
+    const stats = statIfAccessible(path.join(parentDir, dirent.name));
+    return Boolean(stats && stats.isDirectory());
+  }
+  return false;
+}
+
+export function hasGitConflictMarkers(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return CONFLICT_MARKER_REGEX.test(raw);
+  } catch (e) {
+    return false;
+  }
+}
+
 export function expandHomePath(rawPath, homeDir = HOME_DIR) {
   if (typeof rawPath !== 'string') return '';
   const trimmed = rawPath.trim();
@@ -67,6 +91,10 @@ export function expandHomePath(rawPath, homeDir = HOME_DIR) {
     return homeDir ? path.join(homeDir, trimmed.slice(2)) : trimmed;
   }
   return trimmed;
+}
+
+function formatShellPath(targetPath) {
+  return /\s/.test(targetPath) ? JSON.stringify(targetPath) : targetPath;
 }
 
 function skipJson5Trivia(src, startIdx) {
@@ -121,6 +149,10 @@ export function parseJsonLoose(raw) {
         const c = cleaned[i];
         if (c === '\\') {
           const next = cleaned[i + 1];
+          if (next === undefined) {
+            i++;
+            break;
+          }
           if (next === '\r' && cleaned[i + 2] === '\n') {
             i += 3;
             continue;
@@ -139,11 +171,34 @@ export function parseJsonLoose(raw) {
             i += 2;
             continue;
           }
-          if (next !== undefined) {
+          if (next === 'v') {
+            out += '\\u000b';
+            i += 2;
+            continue;
+          }
+          if (next === '0' && !/[0-9]/.test(cleaned[i + 2] || '')) {
+            out += '\\u0000';
+            i += 2;
+            continue;
+          }
+          if (next === 'x' && /^[0-9a-fA-F]{2}$/.test(cleaned.slice(i + 2, i + 4))) {
+            out += `\\u00${cleaned.slice(i + 2, i + 4)}`;
+            i += 4;
+            continue;
+          }
+          if ('\\/bfnrt'.includes(next)) {
             out += `\\${next}`;
             i += 2;
             continue;
           }
+          if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(cleaned.slice(i + 2, i + 6))) {
+            out += `\\u${cleaned.slice(i + 2, i + 6)}`;
+            i += 6;
+            continue;
+          }
+          out += next === '"' ? '\\"' : next;
+          i += 2;
+          continue;
         }
         if (c === quote) {
           i++;
@@ -154,13 +209,12 @@ export function parseJsonLoose(raw) {
           i++;
           continue;
         }
-        if (c === '\n') {
-          out += '\\n';
-          i++;
-          continue;
-        }
-        if (c === '\r') {
-          out += '\\r';
+        const code = c.charCodeAt(0);
+        if (code < 0x20) {
+          if (c === '\n') out += '\\n';
+          else if (c === '\r') out += '\\r';
+          else if (c === '\t') out += '\\t';
+          else out += `\\u${code.toString(16).padStart(4, '0')}`;
           i++;
           continue;
         }
@@ -227,8 +281,20 @@ export function parseJsonLoose(raw) {
     const lookahead = skipJson5Trivia(cleaned, end);
     if (expectingKey && cleaned[lookahead] === ':') {
       tokens.push(JSON.stringify(word));
+    } else if (/^[+-]?0[xX][0-9a-fA-F]+$/.test(word)) {
+      const sign = word.startsWith('-') ? -1 : 1;
+      const hexDigits = word.replace(/^[+-]?0[xX]/, '');
+      tokens.push(String(sign * parseInt(hexDigits, 16)));
+    } else if (/^[+-]?\.\d+(?:[eE][+-]?\d+)?$/.test(word)) {
+      const sign = word.startsWith('-') ? '-' : '';
+      tokens.push(`${sign}0${word.replace(/^[+-]/, '')}`);
+    } else if (/^[+-]?\d+\.(?:[eE][+-]?\d+)?$/.test(word)) {
+      const normalized = word.replace(/^\+/, '').replace(/\.([eE]|$)/, '.0$1');
+      tokens.push(normalized);
     } else if (/^\+\d/.test(word)) {
       tokens.push(word.slice(1));
+    } else if (word === 'Infinity' || word === '+Infinity' || word === '-Infinity' || word === 'NaN') {
+      tokens.push('null');
     } else {
       tokens.push(word);
     }
@@ -240,11 +306,14 @@ export function parseJsonLoose(raw) {
 }
 
 export function resolveOpenClawPaths(homeDir = HOME_DIR) {
-  let baseDir = homeDir ? path.join(homeDir, '.openclaw') : '';
+  const profile = process.env.OPENCLAW_PROFILE ? process.env.OPENCLAW_PROFILE.trim() : '';
+  const defaultDirName = profile && profile !== 'default' ? `.openclaw-${profile}` : '.openclaw';
+  let baseDir = homeDir ? path.join(homeDir, defaultDirName) : '';
+
   if (process.env.OPENCLAW_HOME && process.env.OPENCLAW_HOME.trim()) {
     const rawHome = expandHomePath(process.env.OPENCLAW_HOME, homeDir);
-    const nested = path.join(rawHome, '.openclaw');
-    baseDir = path.basename(rawHome) === '.openclaw' || !statIfAccessible(nested) ? rawHome : nested;
+    const nested = path.join(rawHome, defaultDirName);
+    baseDir = path.basename(rawHome).startsWith('.openclaw') || !statIfAccessible(nested) ? rawHome : nested;
   }
 
   const stateDir = process.env.OPENCLAW_STATE_DIR && process.env.OPENCLAW_STATE_DIR.trim()
@@ -267,6 +336,13 @@ export function resolveClaudeDir(homeDir = HOME_DIR) {
     return expandHomePath(process.env.CLAUDE_CONFIG_DIR, homeDir);
   }
   return homeDir ? path.join(homeDir, '.claude') : '';
+}
+
+export function resolveCodexDir(homeDir = HOME_DIR) {
+  if (process.env.CODEX_HOME && process.env.CODEX_HOME.trim()) {
+    return expandHomePath(process.env.CODEX_HOME, homeDir);
+  }
+  return homeDir ? path.join(homeDir, '.codex') : '';
 }
 
 const packagePath = path.join(SKILL_DIR, 'package.json');
@@ -325,19 +401,26 @@ function extractJobsFromValue(val, outJobs, seenKeys) {
 export function readOpenClawCronJobs(homeDir = HOME_DIR, openclawConfig = null) {
   const jobs = [];
   const seenKeys = new Set();
+  const allJobs = [];
+  const allSeenKeys = new Set();
   let envAuthoritative = false;
+
+  const addActiveAndAll = val => {
+    extractJobsFromValue(val, jobs, seenKeys);
+    extractJobsFromValue(val, allJobs, allSeenKeys);
+  };
 
   if (process.env.OPENCLAW_CRON_LIST && process.env.OPENCLAW_CRON_LIST.trim()) {
     try {
       const parsed = parseJsonLoose(process.env.OPENCLAW_CRON_LIST);
-      extractJobsFromValue(parsed, jobs, seenKeys);
+      addActiveAndAll(parsed);
       envAuthoritative = true;
     } catch (e) {}
   }
 
   const cfg = openclawConfig || readOpenClawConfig(homeDir);
   if (cfg) {
-    extractJobsFromValue(cfg.cron?.jobs || cfg.jobs, jobs, seenKeys);
+    addActiveAndAll(cfg.cron?.jobs || cfg.jobs);
   }
 
   const { baseDir, stateDir } = resolveOpenClawPaths(homeDir);
@@ -353,7 +436,7 @@ export function readOpenClawCronJobs(homeDir = HOME_DIR, openclawConfig = null) 
     if (!storePath || !statIfAccessible(storePath)) continue;
     try {
       const parsed = parseJsonLoose(fs.readFileSync(storePath, 'utf8'));
-      extractJobsFromValue(parsed, jobs, seenKeys);
+      addActiveAndAll(parsed);
       hasJsonStore = true;
     } catch (e) {
       checkAccess(e);
@@ -371,6 +454,8 @@ export function readOpenClawCronJobs(homeDir = HOME_DIR, openclawConfig = null) 
   }
 
   let hasSqliteStore = false;
+  let hasCronJobsTable = false;
+
   for (const dbPath of sqliteCandidates) {
     if (!dbPath || !statIfAccessible(dbPath)) continue;
     hasSqliteStore = true;
@@ -385,35 +470,65 @@ export function readOpenClawCronJobs(homeDir = HOME_DIR, openclawConfig = null) 
         for (const t of tables) {
           if (!t?.name || !/^[A-Za-z0-9_]+$/.test(t.name)) continue;
           const isCronTable = /cron/i.test(t.name);
+          const isHistoryTable = /(?:run|history|log|event|quarantine)s?$/i.test(t.name);
+          if (t.name === 'cron_jobs') hasCronJobsTable = true;
+
           const cols = db.prepare(`PRAGMA table_info(${t.name})`).all();
           const textCols = cols
             .filter(c => c?.name && /^[A-Za-z0-9_]+$/.test(c.name) && !/blob/i.test(String(c.type || '')))
             .map(c => c.name);
           if (textCols.length === 0) continue;
 
-          const rows = isCronTable
+          const rows = isCronTable && !isHistoryTable
             ? db.prepare(`SELECT ${textCols.join(', ')} FROM ${t.name}`).all()
             : db.prepare(`SELECT ${textCols.join(', ')} FROM ${t.name} LIMIT 200`).all();
 
+          const targetJobs = isHistoryTable ? allJobs : jobs;
+          const targetSeen = isHistoryTable ? allSeenKeys : seenKeys;
+
           for (const row of rows) {
             if (!row || typeof row !== 'object') continue;
-            if (isCronTable && (row.name || row.job_id || row.id) && (row.schedule || row.schedule_json || row.payload || row.payload_json)) {
+            const rowEnabled = row.enabled === undefined || row.enabled === null
+              ? true
+              : Boolean(row.enabled !== 0 && row.enabled !== false && row.enabled !== '0' && row.enabled !== 'false');
+
+            if (typeof row.job_json === 'string' && row.job_json.trim()) {
+              try {
+                const parsedJob = parseJsonLoose(row.job_json);
+                if (parsedJob && typeof parsedJob === 'object') {
+                  const merged = {
+                    ...parsedJob,
+                    id: parsedJob.id || parsedJob.jobId || row.job_id || row.id,
+                    name: parsedJob.name || row.name,
+                    enabled: rowEnabled && parsedJob.enabled !== false
+                  };
+                  extractJobsFromValue(merged, targetJobs, targetSeen);
+                  extractJobsFromValue(merged, allJobs, allSeenKeys);
+                }
+              } catch (e) {}
+            } else if (isCronTable && (row.name || row.job_id || row.id) && (row.schedule || row.schedule_json || row.payload || row.payload_json)) {
               const scheduleObj = typeof row.schedule === 'string' || typeof row.schedule_json === 'string'
                 ? parseJsonLoose(row.schedule || row.schedule_json)
                 : row.schedule;
               const payloadObj = typeof row.payload === 'string' || typeof row.payload_json === 'string'
                 ? parseJsonLoose(row.payload || row.payload_json)
                 : row.payload;
-              extractJobsFromValue({
+              const merged = {
                 id: row.id || row.job_id,
                 name: row.name,
+                enabled: rowEnabled,
                 schedule: scheduleObj || undefined,
                 payload: payloadObj || undefined
-              }, jobs, seenKeys);
+              };
+              extractJobsFromValue(merged, targetJobs, targetSeen);
+              extractJobsFromValue(merged, allJobs, allSeenKeys);
             }
-            for (const val of Object.values(row)) {
+
+            for (const [colName, val] of Object.entries(row)) {
+              if (colName === 'job_json') continue;
               if (typeof val === 'string' && (val.includes('agentTurn') || val.includes('systemEvent') || val.includes('lens-'))) {
-                extractJobsFromValue(val, jobs, seenKeys);
+                extractJobsFromValue(val, targetJobs, targetSeen);
+                extractJobsFromValue(val, allJobs, allSeenKeys);
               }
             }
           }
@@ -427,8 +542,8 @@ export function readOpenClawCronJobs(homeDir = HOME_DIR, openclawConfig = null) 
   }
 
   const hasLensJob = jobs.some(j => j?.name === 'lens-distillation' || j?.name === 'lens-interview');
-  const authoritative = envAuthoritative || hasLensJob || (hasJsonStore && !hasSqliteStore);
-  return { authoritative, jobs };
+  const authoritative = envAuthoritative || hasCronJobsTable || hasLensJob || (hasJsonStore && !hasSqliteStore);
+  return { authoritative, jobs, allJobs };
 }
 
 export function normalizeOffset(offset) {
@@ -459,7 +574,14 @@ function getInterviewCronExpr(phase) {
 function detectDefaultRunner(openclawConfig = null) {
   const { baseDir, stateDir } = resolveOpenClawPaths(HOME_DIR);
   const claudeDir = resolveClaudeDir(HOME_DIR);
-  if (process.env.OPENCLAW_CRON_LIST || process.env.OPENCLAW_HOME || process.env.OPENCLAW_STATE_DIR || process.env.OPENCLAW_CONFIG_PATH) {
+  const codexDir = resolveCodexDir(HOME_DIR);
+  if (
+    process.env.OPENCLAW_CRON_LIST ||
+    process.env.OPENCLAW_HOME ||
+    process.env.OPENCLAW_STATE_DIR ||
+    process.env.OPENCLAW_CONFIG_PATH ||
+    process.env.OPENCLAW_PROFILE
+  ) {
     return 'openclaw';
   }
   if (process.env.ANTIGRAVITY_CLI_ALIAS || process.env.ANTIGRAVITY_AGENT) return 'antigravity';
@@ -475,12 +597,7 @@ function detectDefaultRunner(openclawConfig = null) {
   if (process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT) return 'claude';
   if (process.env.CODEX_SANDBOX || process.env.CODEX_THREAD_ID) return 'codex';
   if (claudeDir && statIfAccessible(claudeDir)) return 'claude';
-  if (
-    (process.env.CODEX_HOME && statIfAccessible(expandHomePath(process.env.CODEX_HOME, HOME_DIR))) ||
-    (HOME_DIR && statIfAccessible(path.join(HOME_DIR, '.codex')))
-  ) {
-    return 'codex';
-  }
+  if (codexDir && statIfAccessible(codexDir)) return 'codex';
   return 'none';
 }
 
@@ -621,7 +738,6 @@ function getGitIdentityArgs() {
       execFileSync('git', ['config', 'user.name'], {
         cwd: LENS_DIR,
         encoding: 'utf8',
-        env: GIT_ENV,
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 3000
       }).trim()
@@ -632,7 +748,6 @@ function getGitIdentityArgs() {
       execFileSync('git', ['config', 'user.email'], {
         cwd: LENS_DIR,
         encoding: 'utf8',
-        env: GIT_ENV,
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 3000
       }).trim()
@@ -646,16 +761,42 @@ function getGitIdentityArgs() {
 }
 
 export function runLensGit(args, options = {}) {
-  const needsIdentity = args[0] === 'commit' || args[0] === 'rebase';
-  const fullArgs = needsIdentity ? [...getGitIdentityArgs(), ...args] : args;
+  const nonInteractiveArgs = ['-c', 'credential.interactive=never', '-c', 'core.askPass='];
+  const needsIdentity = args[0] === 'commit' || args[0] === 'rebase' || args[0] === 'merge';
+  const fullArgs = [
+    ...nonInteractiveArgs,
+    ...(needsIdentity ? getGitIdentityArgs() : []),
+    ...args
+  ];
   return execFileSync('git', fullArgs, {
     cwd: LENS_DIR,
     encoding: 'utf8',
-    env: GIT_ENV,
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 15000,
     ...options
   });
+}
+
+export function getLensAttachedBranch() {
+  try {
+    const ref = runLensGit(['symbolic-ref', '-q', '--short', 'HEAD'], { timeout: 3000 }).trim();
+    return ref || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+export function getLensPrimaryRemote() {
+  try {
+    const remotes = runLensGit(['remote'], { timeout: 3000 })
+      .split(/\r?\n/)
+      .map(r => r.trim())
+      .filter(Boolean);
+    if (remotes.includes('origin')) return 'origin';
+    return remotes[0] || null;
+  } catch (e) {
+    return null;
+  }
 }
 
 export function getLensUpstreamSha() {
@@ -666,43 +807,194 @@ export function getLensUpstreamSha() {
   }
 }
 
+export function hasLensHeadCommit() {
+  try {
+    return Boolean(runLensGit(['rev-parse', '--verify', 'HEAD'], { timeout: 3000 }).trim());
+  } catch (e) {
+    return false;
+  }
+}
+
+export function ensureLensUpstreamAttached(savedScopeRaw = null) {
+  if (getLensUpstreamSha()) return true;
+  const localBranch = getLensAttachedBranch();
+  if (!localBranch) return false;
+  const remote = getLensPrimaryRemote();
+  if (!remote) return false;
+
+  try {
+    runLensGit(['fetch', '--quiet', remote], { stdio: 'ignore', timeout: 15000 });
+  } catch (fetchErr) {
+    return false;
+  }
+
+  let remoteBranch = '';
+  try {
+    const symHead = runLensGit(['symbolic-ref', '-q', '--short', `refs/remotes/${remote}/HEAD`], { timeout: 3000 }).trim();
+    if (symHead.startsWith(`${remote}/`)) {
+      remoteBranch = symHead.slice(remote.length + 1);
+    }
+  } catch (e) {}
+
+  if (!remoteBranch) {
+    const candidates = [localBranch, 'main', 'master'];
+    for (const cand of candidates) {
+      try {
+        const sha = runLensGit(['rev-parse', '--verify', `refs/remotes/${remote}/${cand}`], { timeout: 3000 }).trim();
+        if (sha) {
+          remoteBranch = cand;
+          break;
+        }
+      } catch (e) {}
+    }
+  }
+
+  if (!remoteBranch) return false;
+
+  try {
+    if (!hasLensHeadCommit()) {
+      const templatesDir = path.join(__dirname, 'templates');
+      const customizedNodes = new Map();
+      for (const nodeName of ['AXIOM.yaml', 'ETHOS.yaml', 'MODUS.yaml']) {
+        const nodePath = path.join(LENS_DIR, nodeName);
+        const tplPath = path.join(templatesDir, nodeName);
+        if (fs.existsSync(nodePath) && fs.existsSync(tplPath) && !hasGitConflictMarkers(nodePath)) {
+          const curRaw = fs.readFileSync(nodePath, 'utf8');
+          const tplRaw = fs.readFileSync(tplPath, 'utf8');
+          if (curRaw !== tplRaw) {
+            customizedNodes.set(nodePath, curRaw);
+          }
+        }
+      }
+
+      runLensGit(['checkout', '-f', '-B', remoteBranch, '--track', `${remote}/${remoteBranch}`], {
+        stdio: 'ignore',
+        timeout: 10000
+      });
+
+      for (const [nodePath, curRaw] of customizedNodes.entries()) {
+        writeFileIfChanged(nodePath, curRaw);
+      }
+      if (savedScopeRaw) {
+        writeFileIfChanged(path.join(LENS_DIR, 'SCOPE.json'), savedScopeRaw);
+      }
+      ensureLensGitignore();
+      return Boolean(getLensUpstreamSha());
+    }
+
+    if (localBranch !== remoteBranch) {
+      let hasTargetLocal = false;
+      try {
+        hasTargetLocal = Boolean(runLensGit(['rev-parse', '--verify', `refs/heads/${remoteBranch}`], { timeout: 3000 }).trim());
+      } catch (e) {}
+      if (!hasTargetLocal) {
+        runLensGit(['branch', '-M', remoteBranch], { stdio: 'ignore', timeout: 5000 });
+      }
+    }
+
+    runLensGit(['branch', `--set-upstream-to=${remote}/${remoteBranch}`], {
+      stdio: 'ignore',
+      timeout: 5000
+    });
+    return Boolean(getLensUpstreamSha());
+  } catch (e) {
+    return false;
+  }
+}
+
+export function commitDirtyCanonicalFiles() {
+  ensureLensGitignore();
+
+  if (hasLensHeadCommit()) {
+    try {
+      runLensGit(['reset', '-q', 'HEAD'], { stdio: 'ignore', timeout: 5000 });
+    } catch (resetErr) {}
+  }
+
+  const trackedLocal = runLensGit(['ls-files', '--', 'TRACE.txt', 'SCOPE.json'], { timeout: 5000 })
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  if (trackedLocal.length > 0) {
+    runLensGit(['rm', '--cached', '--ignore-unmatch', '--', ...trackedLocal], {
+      stdio: 'ignore',
+      timeout: 5000
+    });
+  }
+
+  const safeExistingFiles = CANONICAL_LENS_FILES.filter(f => {
+    const fp = path.join(LENS_DIR, f);
+    return fs.existsSync(fp) && !hasGitConflictMarkers(fp);
+  });
+
+  if (safeExistingFiles.length > 0) {
+    runLensGit(['add', '--', ...safeExistingFiles], { stdio: 'ignore', timeout: 5000 });
+  }
+
+  const stagedStatus = runLensGit(['diff', '--cached', '--name-status'], {
+    timeout: 5000
+  }).trim();
+
+  if (!stagedStatus) return false;
+
+  const modifiedNodes = [];
+  if (/AXIOM\.ya?ml/i.test(stagedStatus)) modifiedNodes.push('AXIOM');
+  if (/ETHOS\.ya?ml/i.test(stagedStatus)) modifiedNodes.push('ETHOS');
+  if (/MODUS\.ya?ml/i.test(stagedStatus)) modifiedNodes.push('MODUS');
+
+  let commitMsg = 'Distill LENS identity.';
+  if (modifiedNodes.length > 0) {
+    commitMsg = `Distill ${modifiedNodes.join(', ')}.`;
+  }
+
+  runLensGit(['commit', '-m', commitMsg], { stdio: 'ignore', timeout: 5000 });
+  return true;
+}
+
 export function syncLensRepoBeforeRead(scope) {
   if (!scope?.meta?.push) return;
   const gitDir = path.join(LENS_DIR, '.git');
   if (!fs.existsSync(gitDir)) return;
-  if (!getLensUpstreamSha()) return;
+  if (!getLensAttachedBranch()) return;
 
   const scopePath = path.join(LENS_DIR, 'SCOPE.json');
   const savedScopeRaw = fs.existsSync(scopePath) ? fs.readFileSync(scopePath, 'utf8') : null;
 
   try {
-    runLensGit(['fetch', '--quiet'], { stdio: 'ignore', timeout: 15000 });
+    if (!getLensUpstreamSha()) {
+      ensureLensUpstreamAttached(savedScopeRaw);
+    }
+    const remote = getLensPrimaryRemote();
+    if (!getLensUpstreamSha()) return;
+
+    if (remote) {
+      runLensGit(['fetch', '--quiet', remote], { stdio: 'ignore', timeout: 15000 });
+    } else {
+      runLensGit(['fetch', '--quiet'], { stdio: 'ignore', timeout: 15000 });
+    }
+
     const upstreamSha = getLensUpstreamSha();
-    const headSha = runLensGit(['rev-parse', 'HEAD'], { timeout: 5000 }).trim();
-    if (!upstreamSha || !headSha || upstreamSha === headSha) {
+    if (!upstreamSha) return;
+
+    commitDirtyCanonicalFiles();
+
+    const headSha = hasLensHeadCommit()
+      ? runLensGit(['rev-parse', 'HEAD'], { timeout: 5000 }).trim()
+      : '';
+    if (!headSha || upstreamSha === headSha) {
       ensureLensGitignore();
       return;
     }
 
-    const trackedLocal = runLensGit(['ls-files', '--', 'TRACE.txt', 'SCOPE.json'], { timeout: 5000 })
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(Boolean);
-
-    if (trackedLocal.length > 0) {
-      try {
-        runLensGit(['checkout', '-f', 'HEAD', '--', ...trackedLocal], { stdio: 'ignore', timeout: 5000 });
-      } catch (checkoutErr) {}
-    }
-
     try {
-      runLensGit(['rebase', '--autostash', upstreamSha], { stdio: 'ignore', timeout: 15000 });
+      runLensGit(['rebase', upstreamSha], { stdio: 'ignore', timeout: 15000 });
     } catch (rebaseErr) {
       try {
         runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
       } catch (abortErr) {}
       try {
-        runLensGit(['rebase', '--autostash', '-X', 'theirs', upstreamSha], { stdio: 'ignore', timeout: 15000 });
+        runLensGit(['rebase', '-X', 'theirs', upstreamSha], { stdio: 'ignore', timeout: 15000 });
       } catch (fallbackErr) {
         try {
           runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
@@ -723,6 +1015,21 @@ export function syncLensRepoBeforeRead(scope) {
   }
 }
 
+function getTemplateBaselinePendingCount() {
+  if (cachedTemplatePendingCount !== undefined) return cachedTemplatePendingCount;
+  let total = 0;
+  const templatesDir = path.join(__dirname, 'templates');
+  for (const name of ['AXIOM.yaml', 'ETHOS.yaml', 'MODUS.yaml']) {
+    try {
+      const raw = fs.readFileSync(path.join(templatesDir, name), 'utf8');
+      const matches = raw.match(/\[Pending Input\]/g);
+      total += matches ? matches.length : 0;
+    } catch (e) {}
+  }
+  cachedTemplatePendingCount = total || 57;
+  return cachedTemplatePendingCount;
+}
+
 function inferInitialInterviewState(axiomPath, ethosPath, modusPath) {
   const paths = [axiomPath, ethosPath, modusPath];
   const existingPaths = paths.filter(p => fs.existsSync(p));
@@ -730,6 +1037,7 @@ function inferInitialInterviewState(axiomPath, ethosPath, modusPath) {
     return { phase: 'onboarding', questions: 15, hasCalibratedData: false };
   }
 
+  const baselinePending = getTemplateBaselinePendingCount();
   let pendingCount = 0;
   let totalContentLines = 0;
 
@@ -747,7 +1055,7 @@ function inferInitialInterviewState(axiomPath, ethosPath, modusPath) {
   }
 
   const calibratedLines = Math.max(0, totalContentLines - pendingCount - existingPaths.length);
-  if (calibratedLines === 0 || pendingCount >= 44) {
+  if (calibratedLines === 0 || pendingCount >= baselinePending) {
     return { phase: 'onboarding', questions: 15, hasCalibratedData: false };
   }
   if (pendingCount > 22) {
@@ -801,7 +1109,6 @@ function ensureSkillLink(linkPath, reboot = false) {
     fs.symlinkSync(SKILL_DIR, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
     return linkPath;
   } catch (e) {
-    if (!reboot) checkAccess(e);
     return null;
   }
 }
@@ -841,9 +1148,7 @@ function syncSkillLinks(reboot = false, openclawConfig = null) {
     if (claudeLink) linked.push(claudeLink);
   }
 
-  const codexDir = process.env.CODEX_HOME && process.env.CODEX_HOME.trim()
-    ? expandHomePath(process.env.CODEX_HOME, HOME_DIR)
-    : path.join(HOME_DIR, '.codex');
+  const codexDir = resolveCodexDir(HOME_DIR);
   if (codexDir && statIfAccessible(codexDir)) {
     const codexLink = ensureSkillLink(path.join(codexDir, 'skills', 'lens'), reboot);
     if (codexLink) linked.push(codexLink);
@@ -898,16 +1203,18 @@ function syncSkillLinks(reboot = false, openclawConfig = null) {
 }
 
 function buildPrompts() {
-  const distillationPrompt = `Run \`node ${path.join(__dirname, 'distillation.js')}\`. If the output is 'TRACE_EMPTY', reply with ONLY: NO_REPLY and stop. If the output includes 'DISTILLATION_READY', read \`${path.join(SKILL_DIR, 'prompts/distillation.md')}\` and follow it strictly.`;
-  const interviewPrompt = `Run \`node ${path.join(__dirname, 'interview.js')}\`. If the output includes 'INTERVIEW_READY', read \`${path.join(SKILL_DIR, 'prompts/interview.md')}\` and follow it strictly. Generate a single question for the human and stop.`;
+  const distScript = formatShellPath(path.join(__dirname, 'distillation.js'));
+  const intScript = formatShellPath(path.join(__dirname, 'interview.js'));
+  const distillationPrompt = `Run \`node ${distScript}\`. If the output is 'TRACE_EMPTY', reply with ONLY: NO_REPLY and stop. If the output includes 'DISTILLATION_READY', read \`${path.join(SKILL_DIR, 'prompts/distillation.md')}\` and follow it strictly.`;
+  const interviewPrompt = `Run \`node ${intScript}\`. If the output includes 'INTERVIEW_READY', read \`${path.join(SKILL_DIR, 'prompts/interview.md')}\` and follow it strictly. Generate a single question for the human and stop.`;
   return { distillationPrompt, interviewPrompt };
 }
 
 function buildAntigravitySidecarDefinitions(timezone, distillationExpr, interviewExpr, distillationPrompt, interviewPrompt, scope) {
   const lensWorkspaceUri = pathToFileURL(LENS_DIR).href;
-  const distillationScript = path.join(__dirname, 'distillation.js');
-  const interviewScript = path.join(__dirname, 'interview.js');
-  const bootstrapScript = path.join(__dirname, 'bootstrap.js');
+  const distillationScript = formatShellPath(path.join(__dirname, 'distillation.js'));
+  const interviewScript = formatShellPath(path.join(__dirname, 'interview.js'));
+  const bootstrapScript = formatShellPath(path.join(__dirname, 'bootstrap.js'));
   const distModel = resolvePayloadModel(scope.distillation?.model);
   const intModel = resolvePayloadModel(scope.interview?.model);
   const distHour = (3 + normalizeOffset(scope.distillation?.offset)) % 24;
@@ -976,7 +1283,19 @@ function buildAntigravitySidecarDefinitions(timezone, distillationExpr, intervie
   ];
 }
 
-function syncAntigravitySidecars(timezone, distillationExpr, interviewExpr, distillationPrompt, interviewPrompt, scope, reboot = false) {
+function sidecarMatchesExpected(existingObj, expectedConfig) {
+  if (!existingObj || typeof existingObj !== 'object') return false;
+  return (
+    existingObj.builtin === expectedConfig.builtin &&
+    existingObj.restart_policy === expectedConfig.restart_policy &&
+    existingObj.display_name === expectedConfig.display_name &&
+    existingObj.description === expectedConfig.description &&
+    JSON.stringify(existingObj.args) === JSON.stringify(expectedConfig.args) &&
+    JSON.stringify(existingObj.agent_permissions) === JSON.stringify(expectedConfig.agent_permissions)
+  );
+}
+
+function syncAntigravitySidecars(timezone, distillationExpr, interviewExpr, distillationPrompt, interviewPrompt, scope) {
   const synced = [];
   if (!HOME_DIR) return synced;
 
@@ -1001,7 +1320,16 @@ function syncAntigravitySidecars(timezone, distillationExpr, interviewExpr, dist
       const filePath = path.join(dir, 'sidecar.json');
       if (def.enabled) {
         fs.mkdirSync(dir, { recursive: true });
-        writeFileIfChanged(filePath, JSON.stringify(def.config, null, 2) + '\n');
+        let mergedConfig = def.config;
+        if (fs.existsSync(filePath)) {
+          try {
+            const parsedExisting = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            if (parsedExisting && typeof parsedExisting === 'object') {
+              mergedConfig = { ...parsedExisting, ...def.config };
+            }
+          } catch (e) {}
+        }
+        writeFileIfChanged(filePath, JSON.stringify(mergedConfig, null, 2) + '\n');
         synced.push(filePath);
       } else if (fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
@@ -1009,9 +1337,7 @@ function syncAntigravitySidecars(timezone, distillationExpr, interviewExpr, dist
           fs.rmdirSync(dir);
         } catch (rmErr) {}
       }
-    } catch (e) {
-      if (!reboot) checkAccess(e);
-    }
+    } catch (e) {}
   }
 
   return synced;
@@ -1019,7 +1345,19 @@ function syncAntigravitySidecars(timezone, distillationExpr, interviewExpr, dist
 
 export function bootstrap(reboot = false) {
   try {
-    if (!statIfAccessible(LENS_DIR)) fs.mkdirSync(LENS_DIR, { recursive: true });
+    let lstat = null;
+    try {
+      lstat = fs.lstatSync(LENS_DIR);
+    } catch (lstatErr) {
+      checkAccess(lstatErr);
+    }
+    if (lstat && lstat.isSymbolicLink() && !statIfAccessible(LENS_DIR)) {
+      console.error(`LENS_BROKEN_SYMLINK: ${LENS_DIR} is a dangling symbolic link. Mount or fix its target directory.`);
+      process.exit(1);
+    }
+    if (!lstat) {
+      fs.mkdirSync(LENS_DIR, { recursive: true });
+    }
   } catch (e) {
     checkAccess(e);
     throw e;
@@ -1041,11 +1379,21 @@ export function bootstrap(reboot = false) {
   let scope = buildCanonicalScope(null, defaultRunner, initialState);
 
   if (hadExistingScope) {
+    let rawScope = '';
     try {
-      const existing = JSON.parse(fs.readFileSync(scopePath, 'utf8'));
-      scope = buildCanonicalScope(existing, defaultRunner, initialState);
+      rawScope = fs.readFileSync(scopePath, 'utf8');
+      const existing = parseJsonLoose(rawScope);
+      if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        scope = buildCanonicalScope(existing, defaultRunner, initialState);
+      } else {
+        throw new Error('Invalid SCOPE.json root type');
+      }
     } catch (e) {
       checkAccess(e);
+      if (/["']?anonymize["']?\s*:\s*true\b/i.test(rawScope)) {
+        scope.meta.anonymize = true;
+      }
+      console.error('LENS_SCOPE_RECOVERED: Backed up malformed SCOPE.json to scope.json.corrupt.bak and regenerated canonical config.');
       try {
         fs.copyFileSync(scopePath, path.join(LENS_DIR, 'scope.json.corrupt.bak'));
       } catch (copyErr) {}
@@ -1123,8 +1471,7 @@ export function bootstrap(reboot = false) {
     interviewExpr,
     distillationPrompt,
     interviewPrompt,
-    scope,
-    reboot
+    scope
   );
   const isInitialOnboarding = !reboot && !hadExistingScope && !initialState.hasCalibratedData && scope.interview.runner !== 'none' && scope.interview.phase === 'onboarding' && scope.interview.questions === 15;
 
@@ -1187,6 +1534,7 @@ export function preflight(job) {
             const actualDistExpr = distillationCron?.schedule?.expr || distillationCron?.schedule?.cron || '';
             if (
               !distillationCron ||
+              distillationCron.enabled === false ||
               !distillationText.includes(path.join(__dirname, 'distillation.js')) ||
               actualDistExpr !== expectedDistillationExpr ||
               expectedDistModel !== (distillationCron.payload?.model || '')
@@ -1202,6 +1550,7 @@ export function preflight(job) {
             const actualIntExpr = interviewCron?.schedule?.expr || interviewCron?.schedule?.cron || '';
             if (
               !interviewCron ||
+              interviewCron.enabled === false ||
               !interviewText.includes(path.join(__dirname, 'interview.js')) ||
               actualIntExpr !== expectedInterviewExpr
             ) {
@@ -1233,8 +1582,13 @@ export function preflight(job) {
                 break;
               }
               if (def.enabled && exists) {
-                const expectedRaw = JSON.stringify(def.config, null, 2) + '\n';
-                if (fs.readFileSync(sidecarPath, 'utf8') !== expectedRaw) {
+                try {
+                  const parsedSidecar = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
+                  if (!sidecarMatchesExpected(parsedSidecar, def.config)) {
+                    needsReboot = true;
+                    break;
+                  }
+                } catch (sidecarErr) {
                   needsReboot = true;
                   break;
                 }
