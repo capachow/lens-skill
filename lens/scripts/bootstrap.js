@@ -507,18 +507,40 @@ export function readOpenClawCronJobs(homeDir = HOME_DIR, openclawConfig = null) 
                 }
               } catch (e) {}
             } else if (isCronTable && (row.name || row.job_id || row.id) && (row.schedule || row.schedule_json || row.payload || row.payload_json)) {
-              const scheduleObj = typeof row.schedule === 'string' || typeof row.schedule_json === 'string'
-                ? parseJsonLoose(row.schedule || row.schedule_json)
-                : row.schedule;
-              const payloadObj = typeof row.payload === 'string' || typeof row.payload_json === 'string'
-                ? parseJsonLoose(row.payload || row.payload_json)
-                : row.payload;
+              const rawSched = row.schedule ?? row.schedule_json;
+              const rawPayload = row.payload ?? row.payload_json;
+              let scheduleObj = rawSched;
+              if (typeof rawSched === 'string') {
+                const trimmedSched = rawSched.trim();
+                if (trimmedSched) {
+                  try {
+                    scheduleObj = parseJsonLoose(trimmedSched);
+                  } catch (e) {
+                    scheduleObj = { expr: trimmedSched };
+                  }
+                } else {
+                  scheduleObj = undefined;
+                }
+              }
+              let payloadObj = rawPayload;
+              if (typeof rawPayload === 'string') {
+                const trimmedPayload = rawPayload.trim();
+                if (trimmedPayload) {
+                  try {
+                    payloadObj = parseJsonLoose(trimmedPayload);
+                  } catch (e) {
+                    payloadObj = { text: trimmedPayload };
+                  }
+                } else {
+                  payloadObj = undefined;
+                }
+              }
               const merged = {
                 id: row.id || row.job_id,
                 name: row.name,
                 enabled: rowEnabled,
-                schedule: scheduleObj || undefined,
-                payload: payloadObj || undefined
+                schedule: scheduleObj && typeof scheduleObj === 'object' ? scheduleObj : undefined,
+                payload: payloadObj && typeof payloadObj === 'object' ? payloadObj : undefined
               };
               extractJobsFromValue(merged, targetJobs, targetSeen);
               extractJobsFromValue(merged, allJobs, allSeenKeys);
@@ -952,6 +974,27 @@ export function commitDirtyCanonicalFiles() {
   return true;
 }
 
+export function rebaseOntoUpstream(upstreamSha) {
+  try {
+    runLensGit(['rebase', upstreamSha], { stdio: 'ignore', timeout: 15000 });
+    return true;
+  } catch (rebaseErr) {
+    try {
+      runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
+    } catch (abortErr) {}
+
+    try {
+      runLensGit(['rebase', '-X', 'theirs', upstreamSha], { stdio: 'ignore', timeout: 15000 });
+      return true;
+    } catch (fallbackErr) {
+      try {
+        runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
+      } catch (abortErr2) {}
+      return false;
+    }
+  }
+}
+
 export function syncLensRepoBeforeRead(scope) {
   if (!scope?.meta?.push) return;
   const gitDir = path.join(LENS_DIR, '.git');
@@ -987,20 +1030,7 @@ export function syncLensRepoBeforeRead(scope) {
       return;
     }
 
-    try {
-      runLensGit(['rebase', upstreamSha], { stdio: 'ignore', timeout: 15000 });
-    } catch (rebaseErr) {
-      try {
-        runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
-      } catch (abortErr) {}
-      try {
-        runLensGit(['rebase', '-X', 'theirs', upstreamSha], { stdio: 'ignore', timeout: 15000 });
-      } catch (fallbackErr) {
-        try {
-          runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
-        } catch (abortErr2) {}
-      }
-    }
+    rebaseOntoUpstream(upstreamSha);
   } catch (e) {
     checkAccess(e);
   } finally {
@@ -1525,8 +1555,8 @@ export function preflight(job) {
         const cronState = readOpenClawCronJobs(HOME_DIR, openclawConfig);
         if (cronState.authoritative) {
           const crons = cronState.jobs;
-          const distillationCron = crons.find(j => j.name === 'lens-distillation');
-          const interviewCron = crons.find(j => j.name === 'lens-interview');
+          const distillationCron = crons.find(j => j.name === 'lens-distillation' && j.enabled !== false);
+          const interviewCron = crons.find(j => j.name === 'lens-interview' && j.enabled !== false);
 
           if (scope.distillation.runner === 'openclaw') {
             const distillationText = distillationCron?.payload?.message || distillationCron?.payload?.text || '';
@@ -1534,7 +1564,6 @@ export function preflight(job) {
             const actualDistExpr = distillationCron?.schedule?.expr || distillationCron?.schedule?.cron || '';
             if (
               !distillationCron ||
-              distillationCron.enabled === false ||
               !distillationText.includes(path.join(__dirname, 'distillation.js')) ||
               actualDistExpr !== expectedDistillationExpr ||
               expectedDistModel !== (distillationCron.payload?.model || '')
@@ -1550,7 +1579,6 @@ export function preflight(job) {
             const actualIntExpr = interviewCron?.schedule?.expr || interviewCron?.schedule?.cron || '';
             if (
               !interviewCron ||
-              interviewCron.enabled === false ||
               !interviewText.includes(path.join(__dirname, 'interview.js')) ||
               actualIntExpr !== expectedInterviewExpr
             ) {

@@ -24,6 +24,7 @@ import {
   preflight,
   readOpenClawConfig,
   readOpenClawCronJobs,
+  rebaseOntoUpstream,
   resolveClaudeDir,
   resolveCodexDir,
   resolveOpenClawPaths,
@@ -199,6 +200,13 @@ const OPERATIONAL_SLASH_CMD_REGEX = /^(?:\/(?:new|reset|clear|compact|think|thin
 
 const TASK_MODE_SLASH_PREFIX_REGEX = /^\s*(?:\/(?:plan|swarm|goal|boost|grill-me|teamwork|learn|run-workflow)\b[ \t]*)+/i;
 
+const FILE_MENTION_TOKEN_SOURCE = '@(?:[\\w.-]*\\/[\\w./#-]+|[\\w.-]+\\.(?:[jt]sx?|mjs|cjs|py|rs|go|rb|php|java|kt|swift|c|cpp|h|hpp|cs|md|ya?ml|json5?|toml|sql|sh|zsh|bash|css|scss|html?|vue|svelte|astro|env|lock|txt|log|xml|proto|graphql))';
+
+const FILE_MENTION_AT_REGEX = new RegExp(
+  `([ \\t]*)(?:\\([ \\t]*${FILE_MENTION_TOKEN_SOURCE}[ \\t]*\\)|(?:^|(?<=[\\s([{"']))${FILE_MENTION_TOKEN_SOURCE}(?=$|[\\s)\\]}.,;:!?"']))([ \\t]*)`,
+  'gi'
+);
+
 function forEachJsonlLine(filePath, onLine) {
   let fd = null;
   try {
@@ -309,6 +317,10 @@ function stripInjectedXml(input) {
     if (next === cur) break;
     cur = next;
   }
+  cur = cur.replace(
+    /<(?:SYSTEM_MESSAGE|BROWSER_HOST_FACTS|EPHEMERAL_MESSAGE|SWARM_BOARD|BOARD_MESSAGE|ATTACHED_FILES|FILE_CONTENT)(?:\s[^>]*)?(?<!\/)>[\s\S]*$/gi,
+    ''
+  );
   cur = cur.replace(SELF_CLOSING_INJECTED_XML_REGEX, '');
   cur = cur.replace(/<\/?(?:image|automation-card|plugin-card)(?:\s[^>]*)?>/gi, '');
   cur = cur.replace(/<media:[a-z0-9_.-]+>\s*/gi, '');
@@ -402,7 +414,9 @@ function stripUnfencedJsonBlocks(text) {
       }
     }
 
-    if (/^\s*"[^"\n]+"\s*:\s*(?:["\d\[{]|true\b|false\b|null\b).*,?\s*$/.test(lines[i])) {
+    if (
+      /^\s*"[^"\n]+"\s*:\s*(?:"(?:\\.|[^"\\\r\n])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|\{(?:\s*\})?|\[(?:\s*\])?),?\s*$/.test(lines[i])
+    ) {
       i++;
       continue;
     }
@@ -453,10 +467,16 @@ function isAutomatedPromptMatch(text, automationCheck) {
 function isContaminatedParagraph(para, subjectNames) {
   const trimmed = para.trim();
   if (!trimmed) return true;
-  if (/^---+$/.test(trimmed)) return true;
   if (trimmed.length > 2000) return true;
+  if (/^\S+:$/.test(trimmed)) return true;
 
-  if (/^(?:[A-Z][A-Za-z .'-]{1,40}|[a-z0-9_.-]{2,32})\s+(?:[—–-]\s+)?(?:(?:Today|Yesterday)\s+at\s+)?\[?\d{1,2}:\d{2}(?:\s*(?:AM|PM))?\]?\s*(?:\r?\n|$)/m.test(trimmed)) {
+  if (
+    /^(?:(?:[A-Z][A-Za-z.'-]{1,20}(?: [A-Z][A-Za-z.'-]{1,20}){0,2}|[a-z0-9_.-]{2,32})(?:\s+[—–-]\s+(?:(?:Today|Yesterday)\s+at\s+)?\d{1,2}:\d{2}(?:\s*(?:AM|PM))?|\s+(?:Today|Yesterday)\s+at\s+\d{1,2}:\d{2}(?:\s*(?:AM|PM))?|\s+\[\d{1,2}:\d{2}(?:\s*(?:AM|PM))?\]| {2,}\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)|[A-Z][a-z.'-]{1,20} [A-Z][a-z.'-]{1,20} \d{1,2}:\d{2}\s*(?:AM|PM))[ \t]*\r?\n\S/m.test(trimmed)
+  ) {
+    return true;
+  }
+
+  if (/^(?:Hi|Hello|Hey|Dear)\s+[A-Z][A-Za-z.'-]*(?: [A-Z][A-Za-z.'-]*){0,3}[,!:]?$/.test(trimmed)) {
     return true;
   }
 
@@ -499,8 +519,11 @@ function isContaminatedParagraph(para, subjectNames) {
   if (/^(?:diff --git |---\s+[ab]\/\S+|@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@)/m.test(trimmed)) {
     return true;
   }
-  const diffLines = trimmed.match(/^[+-](?![+-]{2}|\s*$).+/gm);
+  const diffLines = trimmed.match(/^[+-](?![+-]{2})(?:\t| {2,}\S|[A-Za-z_$#@/<{\[(]).+/gm);
   if (diffLines && diffLines.length >= 2) return true;
+  if (/^-[ \t]*[A-Za-z_][\w.-]*\s*[:=]/m.test(trimmed) && /^\+[ \t]*[A-Za-z_][\w.-]*\s*[:=]/m.test(trimmed)) {
+    return true;
+  }
 
   const headerMatches = trimmed.match(/^(?:Credentials|Degrees?|Education|Experience|Certifications|Licensure|Qualifications|Specialties|From|To|Cc|Bcc|Reply-To|Subject|Sent|Date):\s*/gm);
   if (headerMatches && headerMatches.length >= 2) return true;
@@ -524,7 +547,7 @@ function isContaminatedParagraph(para, subjectNames) {
     return true;
   }
 
-  const codeStmtMatches = trimmed.match(/^\s*(?:import\s+.+\s+from\s+['"]|export\s+(?:default\s+|async\s+)?(?:function|const|class|interface|type)\b|(?:const|let|var)\s+[\w{[].*=\s*|def\s+\w+\s*\(.*\):|func\s+\w+\s*\(|return\s+[<{\w'"`].*;\s*$)/gm);
+  const codeStmtMatches = trimmed.match(/^\s*(?:[+-]\s*)?(?:import\s+.+\s+from\s+['"]|export\s+(?:default\s+|async\s+)?(?:function|const|class|interface|type)\b|(?:const|let|var)\s+[\w{[].*=\s*|def\s+\w+\s*\(.*\):|func\s+\w+\s*\(|return\s+[<{\w'"`].*;\s*$)/gm);
   if (codeStmtMatches && codeStmtMatches.length >= 2) return true;
 
   return false;
@@ -548,13 +571,6 @@ function cleanUserText(rawText, subjectNames = new Set(), automationCheck = new 
     return '';
   }
 
-  if (
-    /<(?:SYSTEM_MESSAGE|BROWSER_HOST_FACTS|EPHEMERAL_MESSAGE)\b/i.test(rawText) &&
-    !/<USER_REQUEST\b/i.test(rawText)
-  ) {
-    return '';
-  }
-
   const convInfoMatch = rawText.match(/Conversation info \(untrusted metadata\):\s*```[a-z]*\s*([\s\S]*?)```/i);
   if (
     convInfoMatch &&
@@ -565,7 +581,18 @@ function cleanUserText(rawText, subjectNames = new Set(), automationCheck = new 
   }
 
   let text = rawText.replace(
-    /The following is a <[A-Za-z0-9_:-]+> not actually sent by the user\.[^\r\n]*\r?\n*/gi,
+    /The following is a <([A-Za-z0-9_:-]+)> not actually sent by the user\.[^\r\n]*\r?\n*(?:<\1(?:\s[^>]*)?>[\s\S]*?<\/\1>\s*)?/gi,
+    ''
+  );
+
+  text = stripInjectedXml(text);
+
+  if (/<(?:SYSTEM_MESSAGE|BROWSER_HOST_FACTS|EPHEMERAL_MESSAGE)\b/i.test(text)) {
+    return '';
+  }
+
+  text = text.replace(
+    /^\s*# Context from my IDE setup:[\s\S]*?^## My request for Codex:[ \t]*\r?\n?/im,
     ''
   );
 
@@ -576,16 +603,9 @@ function cleanUserText(rawText, subjectNames = new Set(), automationCheck = new 
   if (/<USER_REQUEST(?:\s[^>]*)?>/i.test(text)) {
     const reqMatches = [...text.matchAll(/<USER_REQUEST(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/USER_REQUEST>/gi)];
     if (reqMatches.length > 0) {
-      text = reqMatches.map(m => m[1]).join('\n\n');
+      text = stripInjectedXml(reqMatches.map(m => m[1]).join('\n\n'));
     }
   }
-
-  text = stripInjectedXml(text);
-
-  text = text.replace(
-    /^\s*# Context from my IDE setup:[\s\S]*?^## My request for Codex:[ \t]*\r?\n?/im,
-    ''
-  );
 
   if (/^\s*System(?: \([^)]+\))?:/i.test(text)) {
     const inboundTurnMatch = text.match(
@@ -655,12 +675,14 @@ function cleanUserText(rawText, subjectNames = new Set(), automationCheck = new 
   text = text.replace(/^[ \t]*>.*$/gm, '');
   text = stripUnifiedDiffBlocks(text);
   text = stripUnfencedJsonBlocks(text);
-  text = text.replace(/"?\[@[^\]]+\]\([^)\s]+\)"?/g, '');
   text = text.replace(
-    /(?:^|(?<=\s))@(?:[\w.-]*\/[\w./#-]+|[\w.-]+\.(?:[jt]sx?|mjs|cjs|py|rs|go|rb|php|java|kt|swift|c|cpp|h|hpp|cs|md|ya?ml|json5?|toml|sql|sh|zsh|bash|css|scss|html?|vue|svelte|astro|env|lock|txt|log|xml|proto|graphql))(?:(?=\s)|$)/gi,
-    ''
+    /([ \t]*)(?:\([ \t]*"?\[@[^\]]+\]\([^)\s]+\)"?[ \t]*\)|"?\[@[^\]]+\]\([^)\s]+\)"?)([ \t]*)/g,
+    (_, pre, post) => (pre && post ? ' ' : '')
   );
-  text = text.replace(/[ \t]{2,}/g, ' ');
+  text = text.replace(
+    FILE_MENTION_AT_REGEX,
+    (_, pre, post) => (pre && post ? ' ' : '')
+  );
 
   text = extractFirstHumanBlock(text);
   if (!text) return '';
@@ -1259,8 +1281,14 @@ function collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, 
 
             if (isInitialStep) {
               const raw = entry.content;
+              const strippedRaw = stripInjectedXml(
+                raw.replace(
+                  /The following is a <([A-Za-z0-9_:-]+)> not actually sent by the user\.[^\r\n]*\r?\n*(?:<\1(?:\s[^>]*)?>[\s\S]*?<\/\1>\s*)?/gi,
+                  ''
+                )
+              );
               if (
-                !/<USER_REQUEST\b/i.test(raw) &&
+                !/<USER_REQUEST\b/i.test(strippedRaw) &&
                 (
                   raw.includes('not actually sent by the user') ||
                   /<(?:SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|SWARM_BOARD|BOARD_MESSAGE)\b/i.test(raw) ||
@@ -1987,27 +2015,6 @@ function collectCodexMessages(homeDir, now, subjectNames, automationMeta, anonym
   }
 
   return messages;
-}
-
-function rebaseOntoUpstream(upstreamSha) {
-  try {
-    runLensGit(['rebase', upstreamSha], { stdio: 'ignore', timeout: 15000 });
-    return true;
-  } catch (rebaseErr) {
-    try {
-      runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
-    } catch (abortErr) {}
-
-    try {
-      runLensGit(['rebase', '-X', 'theirs', upstreamSha], { stdio: 'ignore', timeout: 15000 });
-      return true;
-    } catch (fallbackErr) {
-      try {
-        runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
-      } catch (abortErr2) {}
-      return false;
-    }
-  }
 }
 
 function commitLensRepo() {
