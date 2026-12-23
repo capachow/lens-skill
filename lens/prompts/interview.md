@@ -1,13 +1,14 @@
-Read `~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, `~/.lens/MODUS.yaml`, and `~/.lens/SCOPE.json`. If `~/.lens/TRACE.txt` is non-empty, read it for recent context.
-
 **OBJECTIVE:** Calibrate the subject's Trinity Nodes (`AXIOM`, `ETHOS`, `MODUS`) by asking ONE concrete scenario or trade-off question that elicits both decision logic (`ETHOS`) and natural phrasing (`MODUS`).
+
+**REFERENCES:**
+- [references/trinity-definitions.md](../references/trinity-definitions.md) (Node schemas and trait boundaries)
 
 **PROTOCOL:**
 0. **Preflight & Schedule Sync:**
-   - If the trigger message lacks `INTERVIEW_READY`, run `node` on [scripts/interview.js](../scripts/interview.js) from the skill directory (outside the workspace sandbox if needed to access `~/.lens/`) to decrement the question counter and sync `~/.lens/SCOPE.json`.
-   - If stdout contains `BOOTSTRAP_LENS` and the `cron` tool is available, match existing jobs by `name` via `cron` (`list`), `add` or `update` any job in `jobs`, `remove` any job whose `name` is listed in `removeJobs`, and note in your response when recurring schedules are first registered or updated.
+   - If the trigger message lacks `INTERVIEW_READY`, run `node` on [scripts/interview.js](../scripts/interview.js) from the skill directory (outside the workspace sandbox if needed to access `~/.lens/`) to pull remote Git updates (when `"push": true`), decrement the question counter, and sync `~/.lens/SCOPE.json`.
+   - If stdout contains `BOOTSTRAP_LENS` and the `cron` tool is available, match existing jobs by `name` via `cron` (`list`), `add` or `update` any job in `jobs` (ensuring matched jobs are enabled), `remove` any job whose `name` is listed in `removeJobs`, and note in your response when recurring schedules are first registered or updated.
 
-1. **Target Selection:** Identify an uncalibrated `[Pending Input]` placeholder or under-defined key in `~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, or `~/.lens/MODUS.yaml`.
+1. **Target Selection:** Read `~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, `~/.lens/MODUS.yaml`, and `~/.lens/SCOPE.json` (plus `~/.lens/TRACE.txt` if non-empty for recent context), then identify an uncalibrated `[Pending Input]` placeholder or under-defined key in `~/.lens/AXIOM.yaml`, `~/.lens/ETHOS.yaml`, or `~/.lens/MODUS.yaml`.
 2. **Phase Targeting (`~/.lens/SCOPE.json` -> `interview.phase`):**
    - **`onboarding`:** Target foundational facts (`AXIOM`) and core operational preferences. On the very first onboarding question (`questions: 14` after decrement, or all nodes uncalibrated), prefix briefly: *"I've activated your LENS in `~/.lens/` (configured for calibration questions and nightly session distillation per `~/.lens/SCOPE.json`) so I can learn how you think and write as we work together. Let's start with a quick one: [Question]"*
    - **`stabilizing`:** Target `ETHOS` trade-off rules (`decision_heuristics`, `conflict_protocol`, `quality_standards`) via a realistic "X vs. Y" dilemma.
