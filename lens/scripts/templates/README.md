@@ -11,17 +11,17 @@ This directory holds your live identity for the [LENS](https://github.com/capach
 | **`~/.lens/AXIOM.yaml`** | **The Truth (What)** | Objective facts about your life and work: biography, inner circle, daily hardware and tools, infrastructure, active projects, and career history. |
 | **`~/.lens/ETHOS.yaml`** | **The Nature (Who)** | How you think and weigh trade-offs: core doctrines, conditional `decision_heuristics` (*when X conflicts with Y, prioritize X*), risk boundaries, conflict style, taste, and quality standards. |
 | **`~/.lens/MODUS.yaml`** | **The Voice (How)** | How you write and speak: verbatim `voice_anchors`, `contextual_registers` (peer, critique, long-form, diplomatic), sentence rhythm, punctuation habits, and humor. |
-| **`~/.lens/SCOPE.json`** | **State & Settings** | Tracks your LENS version, installation date, PII anonymization toggle, remote Git push toggle, interview calibration phase, schedule runners, enabled distillation sources, and model settings. |
+| **`~/.lens/SCOPE.json`** | **Local Settings** | Machine-local runtime state (gitignored alongside `TRACE.txt`): tracks your LENS version, PII anonymization toggle, remote Git push toggle, interview phase, schedule runners, distillation hour offset, enabled sources, and model settings. |
 | **`~/.lens/TRACE.txt`** | **Scrubbed Buffer** | Local rolling 24-hour buffer of your recent user messages harvested across enabled AI sessions by [distillation.js](../distillation.js) (any message tagged with `#private` is skipped, and `~/.lens/TRACE.txt` is never staged by `--commit`). |
 
 ## Configuring `~/.lens/SCOPE.json`
 
-Edit `~/.lens/SCOPE.json` to change how LENS harvests, schedules, and calibrates:
+Edit `~/.lens/SCOPE.json` to change how LENS harvests, schedules, and calibrates on this machine:
 
 ```json
 {
   "meta": {
-    "version": "2.2.1",
+    "version": "2.3.0",
     "installed": "2026-02-07",
     "anonymize": false,
     "push": false
@@ -35,26 +35,28 @@ Edit `~/.lens/SCOPE.json` to change how LENS harvests, schedules, and calibrates
   "distillation": {
     "runner": "openclaw",
     "model": "default",
+    "offset": 0,
     "sources": [
       "antigravity",
-      "openclaw",
       "claude",
-      "codex"
+      "codex",
+      "openclaw"
     ]
   }
 }
 ```
 
-* **`meta.anonymize`** (`false` by default): URLs, API keys, private keys, passwords, SSNs, bank numbers, and IPs are always scrubbed before saving `~/.lens/TRACE.txt`. Set `"anonymize": true` to also strip emails, phone numbers, street addresses, dates of birth, and social handles.
-* **`meta.push`** (`false` by default): If `~/.lens/` is a Git repository, `--commit` always commits distilled identity changes locally. Set `"push": true` to also run `git push` to your configured private remote after each commit.
+* **`meta.anonymize`** (`false` by default): URLs, API keys, private keys, passwords, SSNs, card/bank numbers, and IPs are always scrubbed before saving `~/.lens/TRACE.txt`. Set `"anonymize": true` to also strip emails, phone numbers, street addresses, dates of birth, and social handles.
+* **`meta.push`** (`false` by default): If `~/.lens/` is a Git repository, `--commit` always commits distilled identity changes locally. Set `"push": true` to automatically pull/rebase remote changes before reading and push updates to your private remote after each commit.
 * **`interview.phase` & `interview.questions`**: `questions` counts down remaining calibration questions across `onboarding` (`15`, 2x daily) and `stabilizing` (`22`, 1x daily) before switching to `habitual` (`"questions": true`, 1x weekly).
-* **`interview.runner` & `distillation.runner`**: Controls which platform runs the recurring background schedule (`"openclaw"`, `"antigravity"`, `"claude"`, `"codex"`, or `"none"` to disable that schedule). Auto-detected on initial bootstrap so multiple installed tools never run duplicate jobs simultaneously.
+* **`interview.runner` & `distillation.runner`**: Controls which platform runs the recurring background schedule on this machine (`"antigravity"`, `"claude"`, `"codex"`, `"openclaw"`, or `"none"` to disable that schedule). Auto-detected on initial bootstrap so multiple installed tools on the same host never run duplicate jobs.
 * **`interview.model` & `distillation.model`**: Set to `"default"` so each platform uses its active default model, or set a specific model identifier to override scheduled runs.
-* **`distillation.sources`**: Controls which local agent platforms [distillation.js](../distillation.js) harvests from (`"antigravity"`, `"openclaw"`, `"claude"`, `"codex"`). All four are enabled by default.
+* **`distillation.offset`** (`0` by default): Hour offset after 3:00 AM (`0` = `0 3 * * *`, `1` = `0 4 * * *`). If multiple machines share a `~/.lens/` Git remote with `"push": true` and collide at the same hour, the trailing machine automatically increments its local `offset` by `+1` so each machine claims its own clean hour slot.
+* **`distillation.sources`**: Controls which local agent platforms [distillation.js](../distillation.js) harvests from (`"antigravity"`, `"claude"`, `"codex"`, `"openclaw"`). All four are enabled by default.
 
 ## Syncing Across Machines
 
-Because `~/.lens/` lives outside the `lens-skill` repository, you can track it in its own private Git repo (and set `"push": true` in `~/.lens/SCOPE.json` for automatic remote pushes) while upgrading or reinstalling the skill without touching your data. On a new machine, clone `~/.lens/` first and then run [bootstrap.js](../bootstrap.js) (which links the skill while leaving your existing `~/.lens/` files intact):
+Because `~/.lens/` lives outside the `lens-skill` repository and uses an allowlist `.gitignore` (`*` with `!AXIOM.yaml`, `!ETHOS.yaml`, `!MODUS.yaml`, `!README.md`, `!.gitignore`) to keep `SCOPE.json`, `TRACE.txt`, and local scratch files untracked, you can sync your Trinity Nodes across multiple machines (such as a Mac workstation and a Linux OpenClaw server) via a private Git repo without runner or schedule collisions. On a new machine, clone `~/.lens/` first, run [bootstrap.js](../bootstrap.js) (which detects your already-calibrated YAML nodes and initializes a local `SCOPE.json`), and set `"push": true` in `~/.lens/SCOPE.json` (and `"interview.runner": "none"` on secondary machines if you only want one host asking scheduled interview questions):
 
 ```bash
 git clone <your-private-lens-repo-url> ~/.lens

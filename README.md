@@ -10,7 +10,7 @@ Most AI output fails because it neither thinks how you think nor writes how you 
 
 Style without judgment is just hollow mimicry, and facts without style read like a robot reciting your resume. LENS separates what is true about your life (`AXIOM`), how you weigh trade-offs (`ETHOS`), and how you actually phrase things (`MODUS`) so your agent reasons through your compass before speaking in your voice.
 
-Identity also should not be a second job to maintain. LENS models one human on one personal machine (no multi-user profiles, persona switchers, or opaque vector databases) and runs natively across **Google Antigravity**, **OpenClaw**, **Claude Code**, and **OpenAI Codex CLI** through the universal `SKILL.md` standard.
+Identity also should not be a second job to maintain. LENS models one human subject across their personal machines (no multi-user profiles, persona switchers, or opaque vector databases) and runs natively across **Google Antigravity**, **OpenClaw**, **Claude Code**, and **OpenAI Codex CLI** through the universal `SKILL.md` standard.
 
 ## The Trinity Nodes
 
@@ -90,16 +90,16 @@ Running `bootstrap.js` handles the local setup automatically:
 1. Initializes `~/.lens/` (`AXIOM.yaml`, `ETHOS.yaml`, `MODUS.yaml`, `README.md`, `SCOPE.json`, `TRACE.txt`), or leaves your existing `~/.lens/` untouched if you already cloned your identity repo from Git.
 2. Detects installed agent platforms and links the skill into each one:
    * **Google Antigravity:** `~/.gemini/config/skills/lens` (unless already registered in `~/.gemini/config/skills.json`)
-   * **OpenClaw:** `<workspace>/skills/lens` (via `~/.openclaw/openclaw.json`, or install via [ClawHub](https://clawhub.ai/capachow/lens))
-   * **Claude Code:** `~/.claude/skills/lens`
+   * **OpenClaw:** `<workspace>/skills/lens` or `~/.openclaw/skills/lens` (via `~/.openclaw/openclaw.json`, or install via [ClawHub](https://clawhub.ai/capachow/lens))
+   * **Claude Code:** `~/.claude/skills/lens` (or `$CLAUDE_CONFIG_DIR/skills/lens`)
    * **OpenAI Codex CLI:** `~/.codex/skills/lens` (or `$CODEX_HOME/skills/lens`)
-3. Auto-detects the default schedule `runner` for `interview.runner` and `distillation.runner` in `~/.lens/SCOPE.json` (`"openclaw"`, `"antigravity"`, `"claude"`, `"codex"`, or `"none"`) so only one platform runs background schedules even when multiple tools are installed.
+3. Auto-detects the default schedule `runner` for `interview.runner` and `distillation.runner` in `~/.lens/SCOPE.json` (`"antigravity"`, `"claude"`, `"codex"`, `"openclaw"`, or `"none"`) so only one platform runs background schedules even when multiple tools are installed.
 
 ### 2. Background Scheduling by Platform
 
-How nightly distillation (`0 3 * * *`) and calibration interviews (`30 11,17 * * *` $\rightarrow$ `30 11 * * *` $\rightarrow$ `30 11 * * 3`) run is controlled by `distillation.runner` and `interview.runner` in `~/.lens/SCOPE.json` (set either to `"none"` to disable its schedule):
+How nightly distillation (`0 3 * * *` by default, shifted by `distillation.offset` hours) and calibration interviews (`30 11,17 * * *` $\rightarrow$ `30 11 * * *` $\rightarrow$ `30 11 * * 3`) run is controlled by `distillation.runner` and `interview.runner` in `~/.lens/SCOPE.json` (set either to `"none"` to disable its schedule):
 
-* **OpenClaw (`"runner": "openclaw"`):** Runs a persistent daemon with a native `cron` tool. On your first LENS interaction (or whenever preflight spots missing schedules in `OPENCLAW_CRON_LIST`), the agent registers `lens-distillation` and `lens-interview` automatically and asks your first calibration question.
+* **OpenClaw (`"runner": "openclaw"`):** Runs a persistent daemon with a native `cron` tool. On your first LENS interaction (or whenever preflight detects drifted schedules), the agent registers or updates `lens-distillation` and `lens-interview` automatically and asks your first calibration question.
 * **Google Antigravity (`"runner": "antigravity"`):** `bootstrap.js` writes the **"LENS Nightly Distillation"** and **"LENS Calibration Interview"** definitions to `~/.gemini/config/sidecars/` with scoped permissions for `~/.lens/`. Open the **Automations Dashboard** (`sidecar://dashboard`) to toggle them on.
 * **Claude Code & OpenAI Codex CLI (`"runner": "claude"` or `"codex"`):** Terminal CLIs only run while a session is open and have no background daemon, so you have three ways to evolve `~/.lens/`:
   1. **Shared harvesting (automatic):** If you also run OpenClaw or Antigravity on the same machine, their overnight jobs automatically harvest your CLI sessions too.
@@ -116,9 +116,9 @@ How nightly distillation (`0 3 * * *`) and calibration interviews (`30 11,17 * *
 
 ## Privacy & Security
 
-Because `~/.lens/` lives in your home directory outside the skill repository, you can version it as its own private Git repo (`git clone <your-private-lens-repo> ~/.lens` on a new machine) and upgrade or reinstall the skill without touching your personal data. When `distillation.js --commit` snapshots updates to a Git-backed `~/.lens/`, only your distilled identity files (`AXIOM.yaml`, `ETHOS.yaml`, `MODUS.yaml`, `SCOPE.json`, `README.md`, `.gitignore`) are committed locally—the raw `TRACE.txt` buffer stays strictly local, and outbound `git push` only runs if you explicitly set `"push": true` in `~/.lens/SCOPE.json`.
+Because `~/.lens/` lives in your home directory outside the skill repository, you can version it as its own private Git repo (`git clone <your-private-lens-repo> ~/.lens` on a new machine) and sync your identity across machines (for example, a Mac workstation and a Linux OpenClaw server) while upgrading or reinstalling the skill without touching your personal data. When `~/.lens/` is a Git repo, an allowlist `.gitignore` (`*` with `!AXIOM.yaml`, `!ETHOS.yaml`, `!MODUS.yaml`, `!README.md`, `!.gitignore`) ensures only your distilled identity files are ever tracked—machine-local runtime state (`SCOPE.json`), the raw `TRACE.txt` buffer, and OS/editor junk stay strictly local. Outbound Git sync (`pull --rebase` + `push`, with automatic `+1` hour `distillation.offset` staggering if two machines ever push concurrently) only runs if you explicitly set `"push": true` in `~/.lens/SCOPE.json`.
 
-* **Configurable source scoping:** `distillation.sources` in `~/.lens/SCOPE.json` (`["antigravity", "openclaw", "claude", "codex"]` by default) lets you control which local AI platforms `distillation.js` harvests from.
+* **Configurable source scoping:** `distillation.sources` in `~/.lens/SCOPE.json` (`["antigravity", "claude", "codex", "openclaw"]` by default) lets you control which local AI platforms `distillation.js` harvests from.
 * **Opt out any message with `#private`:** Any chat message containing `#private` is skipped entirely before `TRACE.txt` is written.
 * **Automatic secret scrubbing:** `distillation.js` strips URLs, API keys, private keys, passwords, SSNs, bank numbers, and IP addresses before a model ever reads `TRACE.txt`. Setting `"anonymize": true` in `~/.lens/SCOPE.json` also scrubs emails, phone numbers, street addresses, dates of birth, and social handles.
 * **Public draft redlines:** `resolve-protocol.md` blocks sensitive `AXIOM` data (biometrics, exact addresses, financial details, and medical context) from ever leaking into external or public-facing drafts.
