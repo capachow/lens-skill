@@ -1,10 +1,30 @@
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
-import { execFileSync } from 'child_process';
-import { DEFAULT_SOURCES, HOME_DIR, LENS_DIR, checkAccess, preflight } from './bootstrap.js';
+import {
+  DEFAULT_SOURCES,
+  HOME_DIR,
+  LENS_DIR,
+  bootstrap,
+  checkAccess,
+  ensureLensGitignore,
+  expandHomePath,
+  getLensUpstreamSha,
+  loadSqlite,
+  normalizeOffset,
+  parseJsonLoose,
+  preflight,
+  readOpenClawConfig,
+  readOpenClawCronJobs,
+  resolveClaudeDir,
+  resolveOpenClawPaths,
+  runLensGit,
+  statIfAccessible,
+  writeFileIfChanged
+} from './bootstrap.js';
 
 const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
+const FRESH_TRACE_WINDOW = 15 * 60 * 1000;
 
 const SYSTEM_PATTERNS = [
   '<<<BEGIN_UNTRUSTED_CHILD_RESULT>>>',
@@ -37,18 +57,17 @@ const CANONICAL_LENS_FILES = [
   'AXIOM.yaml',
   'ETHOS.yaml',
   'MODUS.yaml',
-  'SCOPE.json',
   'README.md',
   '.gitignore'
 ];
 
 const SECURITY_PATTERNS = [
-  { name: 'URL', regex: /https?:\/\/(?:localhost|(?:www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{2,63})\b(?:[-a-zA-Z0-9()@:%_\+.~#?&//=]*)/gi },
+  { name: 'URL', regex: /https?:\/\/(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:www\.)?[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z]{2,63})(?::\d{1,5})?(?:[/?#][^\s"'<>)\]]*)?/gi },
   { name: 'PRIVATE_KEY', regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----/g },
-  { name: 'PASSWORD', regex: /\b(?:(?:password|passwd|secret|token)(?:\s+(?:is|was)\s+|\s*[:=]\s*)|bearer\s+)["']?[^\s,;"']+["']?/gi },
-  { name: 'API_ID_KEYS', regex: /\b(?:(?:sk|pk|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|glpat|AIza|AKIA|ya29)[a-zA-Z0-9._-]{12,}|(?=[a-zA-Z0-9_]*[a-zA-Z])(?=[a-zA-Z0-9_]*\d)[a-zA-Z0-9_]{20,})\b/g },
+  { name: 'PASSWORD', regex: /\b(?:(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*["']?[^\s,;"']+["']?|(?:password|passwd)\s+(?:is|was)\s+(?!(?:expired|invalid|wrong|missing|required|empty|null|none|set|reset|changed|updated)\b)["']?[^\s,;"']+["']?|(?:secret|token)\s+(?:is|was)\s+(?:["'][^"'\r\n]+["']|(?=\S*[\d_/+=-])\S{8,})|bearer\s+[A-Za-z0-9._~+/=-]{8,})/gi },
+  { name: 'API_ID_KEYS', regex: /\b(?:eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxe|xapp|glpat|AIza|AKIA|ASIA|ya29|hf_|npm_|pypi-|pplx-)[a-zA-Z0-9._-]{12,}|[a-fA-F0-9]{32,}|(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{24,})\b/g },
   { name: 'SSN', regex: /\b\d{3}-\d{2}-\d{4}\b/g },
-  { name: 'BANK', regex: /\b(?:\d{9}|\d{10,12})\b/g },
+  { name: 'BANK', regex: /\b(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5}|\d{13,19}|(?:routing|account|acct|iban)(?:\s*(?:number|num|#))?\s*[:=]\s*[A-Z0-9-]{6,34})\b/gi },
   { name: 'IP', regex: /\b(?:\d{1,3}\.){3}\d{1,3}\b|::1\b|\b(?:[a-fA-F0-9]{1,4}:){1,7}:?[a-fA-F0-9]{0,4}(?::[a-fA-F0-9]{1,4}){1,7}\b|\b(?:[a-fA-F0-9]{1,4}:){7,8}[a-fA-F0-9]{1,4}\b/g }
 ];
 
@@ -99,7 +118,7 @@ function redact(text, anonymized = false) {
 function getSubjectNameTokens() {
   const tokens = new Set();
   const axiomPath = path.join(LENS_DIR, 'AXIOM.yaml');
-  if (!fs.existsSync(axiomPath)) return tokens;
+  if (!statIfAccessible(axiomPath)) return tokens;
   try {
     const content = fs.readFileSync(axiomPath, 'utf8');
     const bioMatch = content.match(/^biometrics_and_chronological_timeline:\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+name:\s*["']?([^"'\r\n]+)["']?/m);
@@ -118,7 +137,9 @@ function getSubjectNameTokens() {
         }
       }
     }
-  } catch (e) {}
+  } catch (e) {
+    checkAccess(e);
+  }
   return tokens;
 }
 
@@ -281,7 +302,7 @@ function cleanUserText(rawText, subjectNames = new Set(), automatedPrompts = new
       text = text.replace(/<command-(?:message|args)>[\s\S]*?<\/command-(?:message|args)>/g, '');
     }
 
-    const userRequestMatch = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+    const userRequestMatch = text.match(/<USER_REQUEST>\s*([\s\S]*)\s*<\/USER_REQUEST>/);
     if (userRequestMatch) {
       text = userRequestMatch[1];
     }
@@ -335,7 +356,7 @@ function cleanUserText(rawText, subjectNames = new Set(), automatedPrompts = new
   text = text.replace(/^System(?: \([^)]+\))?: \[.*?\][\s\S]*?(?=\r?\n\s*\r?\n|$)/gm, '');
   text = text.replace(/^Action:\s.*$/gm, '');
   text = text.replace(/Sender \(untrusted metadata\):[^\r\n]*\r?\n```[\s\S]*?```\n*/g, '');
-  text = text.replace(/^\[[^\r\n\]]*\]\s*/gm, '');
+  text = text.replace(/^\[[^\r\n\]()]+\](?!\()\s*/gm, '');
   text = text.replace(/^Current time:.*$/gm, '');
   text = text.replace(/```[\s\S]*?```/g, '');
   text = text.replace(/^>.*$/gm, '');
@@ -427,14 +448,14 @@ function collectAutomationMetadata(homeDir) {
   };
 
   const sidecarsConfigDir = path.join(homeDir, '.gemini/config/sidecars');
-  if (fs.existsSync(sidecarsConfigDir)) {
+  if (statIfAccessible(sidecarsConfigDir)) {
     try {
       const entries = fs.readdirSync(sidecarsConfigDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         sidecarIds.add(entry.name);
         const cfgPath = path.join(sidecarsConfigDir, entry.name, 'sidecar.json');
-        if (fs.existsSync(cfgPath)) {
+        if (statIfAccessible(cfgPath)) {
           try {
             const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
             if (Array.isArray(cfg.args)) {
@@ -445,53 +466,24 @@ function collectAutomationMetadata(homeDir) {
                 registerPrompt(cfg.args[cfg.args.length - 1]);
               }
             }
-          } catch (e) {}
+          } catch (e) {
+            checkAccess(e);
+          }
         }
       }
-    } catch (e) {}
-  }
-
-  const openclawCronStores = new Set([path.join(homeDir, '.openclaw/cron/jobs.json')]);
-  const openclawConfigPath = path.join(homeDir, '.openclaw/openclaw.json');
-  if (fs.existsSync(openclawConfigPath)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(openclawConfigPath, 'utf8'));
-      const jobs = Array.isArray(cfg.cron?.jobs) ? cfg.cron.jobs : (Array.isArray(cfg.jobs) ? cfg.jobs : []);
-      for (const job of jobs) {
-        registerPrompt(job?.payload?.message || job?.payload?.text);
-      }
-      if (typeof cfg.cron?.store === 'string' && cfg.cron.store.trim()) {
-        const storePath = cfg.cron.store.startsWith('~/')
-          ? path.join(homeDir, cfg.cron.store.slice(2))
-          : cfg.cron.store;
-        openclawCronStores.add(storePath);
-      }
-      if (typeof cfg.agents?.defaults?.heartbeat?.prompt === 'string') {
-        registerPrompt(cfg.agents.defaults.heartbeat.prompt);
-      }
-    } catch (e) {}
-  }
-
-  for (const cronStorePath of openclawCronStores) {
-    if (fs.existsSync(cronStorePath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(cronStorePath, 'utf8'));
-        const jobs = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.jobs) ? parsed.jobs : []);
-        for (const job of jobs) {
-          registerPrompt(job?.payload?.message || job?.payload?.text);
-        }
-      } catch (e) {}
+    } catch (e) {
+      checkAccess(e);
     }
   }
 
-  if (process.env.OPENCLAW_CRON_LIST) {
-    try {
-      const parsed = JSON.parse(process.env.OPENCLAW_CRON_LIST);
-      const jobs = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.jobs) ? parsed.jobs : []);
-      for (const job of jobs) {
-        registerPrompt(job?.payload?.message || job?.payload?.text);
-      }
-    } catch (e) {}
+  const openclawConfig = readOpenClawConfig(homeDir);
+  if (typeof openclawConfig?.agents?.defaults?.heartbeat?.prompt === 'string') {
+    registerPrompt(openclawConfig.agents.defaults.heartbeat.prompt);
+  }
+
+  const cronState = readOpenClawCronJobs(homeDir, openclawConfig);
+  for (const job of cronState.jobs) {
+    registerPrompt(job?.payload?.message || job?.payload?.text || job?.message || job?.text);
   }
 
   return { automatedPrompts, sidecarIds, sidecarConvIds, registerPrompt };
@@ -499,24 +491,26 @@ function collectAutomationMetadata(homeDir) {
 
 function statTranscript(logsDir) {
   const fullPath = path.join(logsDir, 'transcript_full.jsonl');
-  try {
-    return { targetPath: fullPath, stats: fs.statSync(fullPath) };
-  } catch (e) {}
+  const fullStats = statIfAccessible(fullPath);
+  if (fullStats) {
+    return { targetPath: fullPath, stats: fullStats };
+  }
 
   const compactPath = path.join(logsDir, 'transcript.jsonl');
-  try {
-    return { targetPath: compactPath, stats: fs.statSync(compactPath) };
-  } catch (e) {}
+  const compactStats = statIfAccessible(compactPath);
+  if (compactStats) {
+    return { targetPath: compactPath, stats: compactStats };
+  }
 
   return null;
 }
 
-async function collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, anonymized) {
+function collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, anonymized) {
   const messages = [];
   const geminiDir = path.join(homeDir, '.gemini');
   const agyDirs = [];
 
-  if (fs.existsSync(geminiDir)) {
+  if (statIfAccessible(geminiDir)) {
     try {
       const dirs = fs.readdirSync(geminiDir, { withFileTypes: true })
         .filter(dirent => dirent.isDirectory() && dirent.name.startsWith('antigravity'))
@@ -532,7 +526,7 @@ async function collectAntigravityMessages(homeDir, now, subjectNames, automation
 
   for (const agyDir of agyDirs) {
     const brainDir = path.join(agyDir, 'brain');
-    if (!fs.existsSync(brainDir)) continue;
+    if (!statIfAccessible(brainDir)) continue;
 
     let conversations = [];
     try {
@@ -564,13 +558,13 @@ async function collectAntigravityMessages(homeDir, now, subjectNames, automation
     if (recentConversations.length === 0) continue;
 
     const sidecarDataDir = path.join(agyDir, 'sidecar_data');
-    if (fs.existsSync(sidecarDataDir)) {
+    if (statIfAccessible(sidecarDataDir)) {
       try {
         const scDirs = fs.readdirSync(sidecarDataDir, { withFileTypes: true }).filter(d => d.isDirectory());
         for (const scDir of scDirs) {
           sidecarIds.add(scDir.name);
           const eventsDir = path.join(sidecarDataDir, scDir.name, 'events');
-          if (!fs.existsSync(eventsDir)) continue;
+          if (!statIfAccessible(eventsDir)) continue;
           const eventFiles = fs.readdirSync(eventsDir).filter(f => f.endsWith('.json'));
           for (const ef of eventFiles) {
             try {
@@ -582,34 +576,42 @@ async function collectAntigravityMessages(homeDir, now, subjectNames, automation
               if (sendMsg?.conversationId) sidecarConvIds.add(sendMsg.conversationId);
               if (sendMsg?.prompt) registerPrompt(sendMsg.prompt);
               if (sendMsg?.message) registerPrompt(sendMsg.message);
-            } catch (e) {}
+            } catch (e) {
+              checkAccess(e);
+            }
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        checkAccess(e);
+      }
     }
 
     const dbPath = path.join(agyDir, 'conversation_summaries.db');
-    if (fs.existsSync(dbPath)) {
-      try {
-        const sqlite = await import('node:sqlite');
-        const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    if (statIfAccessible(dbPath)) {
+      const sqlite = loadSqlite();
+      if (sqlite) {
         try {
-          const rows = db.prepare('SELECT conversation_id, nesting_depth, parent_conversation_id, agent_name, raw_summary FROM conversation_summaries').all();
-          for (const row of rows) {
-            const cid = row.conversation_id;
-            if (!cid || !recentConvIdSet.has(cid)) continue;
-            if ((row.nesting_depth && row.nesting_depth > 0) || row.parent_conversation_id || row.agent_name) {
-              subagentConvIds.add(cid);
-              continue;
+          const db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+          try {
+            const rows = db.prepare('SELECT conversation_id, nesting_depth, parent_conversation_id, agent_name, raw_summary FROM conversation_summaries').all();
+            for (const row of rows) {
+              const cid = row.conversation_id;
+              if (!cid || !recentConvIdSet.has(cid)) continue;
+              if ((row.nesting_depth && row.nesting_depth > 0) || row.parent_conversation_id || row.agent_name) {
+                subagentConvIds.add(cid);
+                continue;
+              }
+              if (isSidecarRawSummary(row.raw_summary, cid, sidecarIds)) {
+                sidecarConvIds.add(cid);
+              }
             }
-            if (isSidecarRawSummary(row.raw_summary, cid, sidecarIds)) {
-              sidecarConvIds.add(cid);
-            }
+          } finally {
+            db.close();
           }
-        } finally {
-          db.close();
+        } catch (e) {
+          checkAccess(e);
         }
-      } catch (e) {}
+      }
     }
 
     for (const { convId, targetPath, mtimeMs } of recentConversations) {
@@ -619,6 +621,7 @@ async function collectAntigravityMessages(homeDir, now, subjectNames, automation
       try {
         lines = fs.readFileSync(targetPath, 'utf8').split('\n');
       } catch (e) {
+        checkAccess(e);
         continue;
       }
 
@@ -656,12 +659,68 @@ function isNonHumanOpenClawValue(val) {
   return /\b(?:subagent|cron|system|automation|daemon|webhook|inter_session|hook|heartbeat)\b/i.test(val);
 }
 
-function parseOpenClawEntry(entry, fallbackTs, now, messages, subjectNames, automatedPrompts, nonHumanSessionIds = new Set(), anonymized = false) {
+function isNonHumanOpenClawRecord(rec) {
+  if (!rec || typeof rec !== 'object') return false;
+  return Boolean(
+    isNonHumanOpenClawValue(rec.id) ||
+    isNonHumanOpenClawValue(rec.sessionId) ||
+    isNonHumanOpenClawValue(rec.session_id) ||
+    isNonHumanOpenClawValue(rec.key) ||
+    isNonHumanOpenClawValue(rec.sessionKey) ||
+    isNonHumanOpenClawValue(rec.session_key) ||
+    isNonHumanOpenClawValue(rec.subagentRole) ||
+    isNonHumanOpenClawValue(rec.subagent_role) ||
+    isNonHumanOpenClawValue(rec.origin?.surface) ||
+    isNonHumanOpenClawValue(rec.origin?.provider) ||
+    rec.spawnedBy ||
+    rec.spawned_by
+  );
+}
+
+function registerNonHumanSessionRecord(rec, nonHumanSessionIds, explicitKey = '') {
+  if (!isNonHumanOpenClawValue(explicitKey) && !isNonHumanOpenClawRecord(rec)) return false;
+  const ids = [
+    explicitKey,
+    rec?.id,
+    rec?.sessionId,
+    rec?.session_id,
+    rec?.key,
+    rec?.sessionKey,
+    rec?.session_key
+  ];
+  for (const id of ids) {
+    if (typeof id === 'string' && id.trim()) {
+      nonHumanSessionIds.add(id.trim());
+    }
+  }
+  return true;
+}
+
+function parseOpenClawEntry(
+  entry,
+  fallbackTs,
+  now,
+  messages,
+  subjectNames,
+  automatedPrompts,
+  nonHumanSessionIds = new Set(),
+  anonymized = false,
+  rowSessionId = ''
+) {
   if (!entry || entry.type !== 'message' || entry.message?.role !== 'user') return;
 
-  const entrySessionId = entry.sessionId || entry.session_id || entry.sessionKey || entry.session_key || '';
-  if (entrySessionId && (nonHumanSessionIds.has(entrySessionId) || isNonHumanOpenClawValue(entrySessionId))) {
-    return;
+  const sessionCandidates = [
+    rowSessionId,
+    entry.sessionId,
+    entry.session_id,
+    entry.sessionKey,
+    entry.session_key
+  ].filter(v => typeof v === 'string' && v.trim());
+
+  for (const sid of sessionCandidates) {
+    if (nonHumanSessionIds.has(sid) || isNonHumanOpenClawValue(sid)) {
+      return;
+    }
   }
 
   const candidateFields = [
@@ -694,82 +753,31 @@ function parseOpenClawEntry(entry, fallbackTs, now, messages, subjectNames, auto
   }
 }
 
-async function collectOpenClawMessages(homeDir, now, subjectNames, automatedPrompts, anonymized) {
-  const messages = [];
+function decodeTranscriptRowPayload(row) {
+  if (typeof row?.event_json === 'string' && row.event_json) {
+    return row.event_json;
+  }
+  if (row?.event_zstd && typeof zlib.zstdDecompressSync === 'function') {
+    try {
+      return zlib.zstdDecompressSync(row.event_zstd).toString('utf8');
+    } catch (e) {
+      return '';
+    }
+  }
+  return '';
+}
+
+function collectOpenClawAgentMessages(agentDir, now, subjectNames, automatedPrompts, anonymized, messages) {
   const nonHumanSessionIds = new Set();
-  const sessionsDir = path.join(homeDir, '.openclaw/agents/main/sessions');
+  const sessionsDir = path.join(agentDir, 'sessions');
   const sessionsIndexPath = path.join(sessionsDir, 'sessions.json');
 
-  if (fs.existsSync(sessionsIndexPath)) {
+  if (statIfAccessible(sessionsIndexPath)) {
     try {
-      const idx = JSON.parse(fs.readFileSync(sessionsIndexPath, 'utf8'));
+      const idx = parseJsonLoose(fs.readFileSync(sessionsIndexPath, 'utf8'));
       if (idx && typeof idx === 'object') {
         for (const [k, v] of Object.entries(idx)) {
-          if (
-            isNonHumanOpenClawValue(k) ||
-            isNonHumanOpenClawValue(v?.key) ||
-            isNonHumanOpenClawValue(v?.sessionKey) ||
-            isNonHumanOpenClawValue(v?.subagentRole) ||
-            isNonHumanOpenClawValue(v?.origin?.surface) ||
-            isNonHumanOpenClawValue(v?.origin?.provider) ||
-            Boolean(v?.spawnedBy)
-          ) {
-            nonHumanSessionIds.add(k);
-            if (v?.sessionId) nonHumanSessionIds.add(v.sessionId);
-            if (v?.id) nonHumanSessionIds.add(v.id);
-          }
-        }
-      }
-    } catch (e) {}
-  }
-
-  const sqlitePath = path.join(homeDir, '.openclaw/agents/main/agent/openclaw-agent.sqlite');
-
-  if (fs.existsSync(sqlitePath)) {
-    try {
-      const stats = fs.statSync(sqlitePath);
-      const walPath = `${sqlitePath}-wal`;
-      const walMtime = fs.existsSync(walPath) ? fs.statSync(walPath).mtimeMs : 0;
-      const latestMtime = Math.max(stats.mtimeMs, walMtime);
-      if (now - latestMtime <= TWENTY_FOUR_HOURS) {
-        const sqlite = await import('node:sqlite');
-        const db = new sqlite.DatabaseSync(sqlitePath, { readOnly: true });
-        try {
-          const rows = db.prepare('SELECT event_json, event_zstd FROM transcript_events').all();
-          const parsedEvents = [];
-          for (const row of rows) {
-            let rawJson = row.event_json;
-            if (!rawJson && row.event_zstd && typeof zlib.zstdDecompressSync === 'function') {
-              rawJson = zlib.zstdDecompressSync(row.event_zstd).toString('utf8');
-            }
-            if (!rawJson) continue;
-            if (!rawJson.includes('"session"') && !(rawJson.includes('"message"') && rawJson.includes('"user"'))) {
-              continue;
-            }
-            try {
-              const entry = JSON.parse(rawJson);
-              if (entry?.type === 'session') {
-                const sid = entry.id || entry.sessionId || entry.session_id;
-                const skey = entry.key || entry.sessionKey || entry.session_key;
-                if (
-                  isNonHumanOpenClawValue(sid) ||
-                  isNonHumanOpenClawValue(skey) ||
-                  isNonHumanOpenClawValue(entry.subagentRole) ||
-                  Boolean(entry.spawnedBy)
-                ) {
-                  if (sid) nonHumanSessionIds.add(sid);
-                  if (skey) nonHumanSessionIds.add(skey);
-                }
-              } else if (entry?.type === 'message' && entry.message?.role === 'user') {
-                parsedEvents.push(entry);
-              }
-            } catch (e) {}
-          }
-          for (const entry of parsedEvents) {
-            parseOpenClawEntry(entry, 0, now, messages, subjectNames, automatedPrompts, nonHumanSessionIds, anonymized);
-          }
-        } finally {
-          db.close();
+          registerNonHumanSessionRecord(v, nonHumanSessionIds, k);
         }
       }
     } catch (e) {
@@ -777,14 +785,150 @@ async function collectOpenClawMessages(homeDir, now, subjectNames, automatedProm
     }
   }
 
-  if (!fs.existsSync(sessionsDir)) return messages;
+  const sqlitePath = path.join(agentDir, 'agent', 'openclaw-agent.sqlite');
+  const sqliteStats = statIfAccessible(sqlitePath);
+
+  if (sqliteStats) {
+    try {
+      const walStats = statIfAccessible(`${sqlitePath}-wal`);
+      const latestMtime = Math.max(sqliteStats.mtimeMs, walStats ? walStats.mtimeMs : 0);
+      if (now - latestMtime <= TWENTY_FOUR_HOURS) {
+        const sqlite = loadSqlite();
+        if (sqlite) {
+          const db = new sqlite.DatabaseSync(sqlitePath, { readOnly: true, timeout: 5000 });
+          try {
+            const hasSessionsTable = db.prepare(
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'"
+            ).get();
+            if (hasSessionsTable) {
+              const sCols = db.prepare('PRAGMA table_info(sessions)')
+                .all()
+                .filter(c => c?.name && /^[A-Za-z0-9_]+$/.test(c.name) && !/blob/i.test(String(c.type || '')))
+                .map(c => c.name);
+              if (sCols.length > 0) {
+                const sRows = db.prepare(`SELECT ${sCols.join(', ')} FROM sessions`).all();
+                for (const sRow of sRows) {
+                  registerNonHumanSessionRecord(sRow, nonHumanSessionIds);
+                  for (const val of Object.values(sRow)) {
+                    if (typeof val === 'string' && val.trim().startsWith('{')) {
+                      try {
+                        registerNonHumanSessionRecord(parseJsonLoose(val), nonHumanSessionIds);
+                      } catch (e) {}
+                    }
+                  }
+                }
+              }
+            }
+
+            const tCols = db.prepare('PRAGMA table_info(transcript_events)').all();
+            if (tCols.length > 0) {
+              const colNames = new Set(tCols.map(c => c?.name).filter(Boolean));
+              const sessionCol = ['session_id', 'sessionId'].find(c => colNames.has(c)) || null;
+              const tsCol = ['created_at', 'timestamp', 'createdAt', 'ts'].find(c => colNames.has(c)) || null;
+              const selectCols = ['rowid'];
+              if (sessionCol) selectCols.push(sessionCol);
+              if (tsCol) selectCols.push(tsCol);
+              if (colNames.has('event_json')) selectCols.push('event_json');
+              if (colNames.has('event_zstd')) selectCols.push('event_zstd');
+
+              let rows = [];
+              if (tsCol) {
+                const cutoffMs = now - TWENTY_FOUR_HOURS;
+                const cutoffSec = Math.floor(cutoffMs / 1000);
+                const cutoffDatePrefix = new Date(cutoffMs - 14 * 60 * 60 * 1000).toISOString().slice(0, 10);
+                const whereClause = `(
+                  ${tsCol} IS NULL OR
+                  (typeof(${tsCol}) IN ('integer', 'real') AND (
+                    (${tsCol} >= 100000000000 AND ${tsCol} >= ?) OR
+                    (${tsCol} > 0 AND ${tsCol} < 100000000000 AND ${tsCol} >= ?)
+                  )) OR
+                  (typeof(${tsCol}) = 'text' AND ${tsCol} >= ?)
+                )`;
+                rows = db.prepare(
+                  `SELECT ${selectCols.join(', ')} FROM transcript_events WHERE ${whereClause}`
+                ).all(cutoffMs, cutoffSec, cutoffDatePrefix);
+
+                if (sessionCol && rows.length > 0) {
+                  const activeSessionIds = [...new Set(
+                    rows
+                      .map(r => r[sessionCol])
+                      .filter(sid => typeof sid === 'string' && sid.trim() && !nonHumanSessionIds.has(sid) && !isNonHumanOpenClawValue(sid))
+                  )];
+                  if (activeSessionIds.length > 0 && activeSessionIds.length <= 500) {
+                    const placeholders = activeSessionIds.map(() => '?').join(', ');
+                    const headerRows = db.prepare(
+                      `SELECT ${selectCols.join(', ')} FROM transcript_events WHERE rowid IN (SELECT MIN(rowid) FROM transcript_events WHERE ${sessionCol} IN (${placeholders}) GROUP BY ${sessionCol})`
+                    ).all(...activeSessionIds);
+                    const seenRowIds = new Set(rows.map(r => r.rowid));
+                    for (const hr of headerRows) {
+                      if (!seenRowIds.has(hr.rowid)) {
+                        rows.unshift(hr);
+                        seenRowIds.add(hr.rowid);
+                      }
+                    }
+                  }
+                }
+              } else {
+                rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM transcript_events`).all();
+              }
+
+              const parsedEvents = [];
+              for (const row of rows) {
+                const rowSessionId = sessionCol && typeof row[sessionCol] === 'string' ? row[sessionCol].trim() : '';
+                if (rowSessionId && (nonHumanSessionIds.has(rowSessionId) || isNonHumanOpenClawValue(rowSessionId))) {
+                  if (rowSessionId) nonHumanSessionIds.add(rowSessionId);
+                  continue;
+                }
+
+                const rawJson = decodeTranscriptRowPayload(row);
+                if (!rawJson) continue;
+                if (!rawJson.includes('"session"') && !(rawJson.includes('"message"') && rawJson.includes('"user"'))) {
+                  continue;
+                }
+
+                try {
+                  const entry = JSON.parse(rawJson);
+                  if (entry?.type === 'session') {
+                    registerNonHumanSessionRecord(entry, nonHumanSessionIds, rowSessionId);
+                  } else if (entry?.type === 'message' && entry.message?.role === 'user') {
+                    const rowTs = tsCol ? parseTimestamp(row[tsCol], 0) : 0;
+                    parsedEvents.push({ entry, rowSessionId, rowTs });
+                  }
+                } catch (e) {}
+              }
+
+              for (const { entry, rowSessionId, rowTs } of parsedEvents) {
+                parseOpenClawEntry(
+                  entry,
+                  rowTs,
+                  now,
+                  messages,
+                  subjectNames,
+                  automatedPrompts,
+                  nonHumanSessionIds,
+                  anonymized,
+                  rowSessionId
+                );
+              }
+            }
+          } finally {
+            db.close();
+          }
+        }
+      }
+    } catch (e) {
+      checkAccess(e);
+    }
+  }
+
+  if (!statIfAccessible(sessionsDir)) return;
 
   let files = [];
   try {
     files = fs.readdirSync(sessionsDir).filter(f => f.endsWith('.jsonl'));
   } catch (e) {
     checkAccess(e);
-    return messages;
+    return;
   }
 
   for (const file of files) {
@@ -792,19 +936,15 @@ async function collectOpenClawMessages(homeDir, now, subjectNames, automatedProm
     if (nonHumanSessionIds.has(baseId) || isNonHumanOpenClawValue(baseId)) continue;
 
     const filePath = path.join(sessionsDir, file);
-    let stats;
-    try {
-      stats = fs.statSync(filePath);
-    } catch (e) {
-      continue;
-    }
-
+    const stats = statIfAccessible(filePath);
+    if (!stats) continue;
     if (now - stats.mtimeMs > TWENTY_FOUR_HOURS) continue;
 
     let lines = [];
     try {
       lines = fs.readFileSync(filePath, 'utf8').split('\n');
     } catch (e) {
+      checkAccess(e);
       continue;
     }
 
@@ -813,22 +953,55 @@ async function collectOpenClawMessages(homeDir, now, subjectNames, automatedProm
       try {
         const entry = JSON.parse(line);
         if (entry?.type === 'session') {
-          const sid = entry.id || entry.sessionId || entry.session_id;
-          const skey = entry.key || entry.sessionKey || entry.session_key;
-          if (
-            (sid && nonHumanSessionIds.has(sid)) ||
-            (skey && nonHumanSessionIds.has(skey)) ||
-            isNonHumanOpenClawValue(sid) ||
-            isNonHumanOpenClawValue(skey) ||
-            isNonHumanOpenClawValue(entry.subagentRole) ||
-            Boolean(entry.spawnedBy)
-          ) {
+          if (registerNonHumanSessionRecord(entry, nonHumanSessionIds, baseId)) {
             break;
           }
           continue;
         }
-        parseOpenClawEntry(entry, stats.mtimeMs, now, messages, subjectNames, automatedPrompts, nonHumanSessionIds, anonymized);
+        parseOpenClawEntry(
+          entry,
+          stats.mtimeMs,
+          now,
+          messages,
+          subjectNames,
+          automatedPrompts,
+          nonHumanSessionIds,
+          anonymized,
+          baseId
+        );
       } catch (e) {}
+    }
+  }
+}
+
+function collectOpenClawMessages(homeDir, now, subjectNames, automatedPrompts, anonymized) {
+  const messages = [];
+  const { baseDir, stateDir } = resolveOpenClawPaths(homeDir);
+  const roots = new Set([stateDir, baseDir].filter(Boolean));
+  const seenAgentDirs = new Set();
+
+  for (const root of roots) {
+    const agentsRoot = path.join(root, 'agents');
+    if (!statIfAccessible(agentsRoot)) continue;
+
+    let entries = [];
+    try {
+      entries = fs.readdirSync(agentsRoot, { withFileTypes: true });
+    } catch (e) {
+      checkAccess(e);
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const candidate = path.join(agentsRoot, entry.name);
+      let resolved = candidate;
+      try {
+        resolved = fs.realpathSync(candidate);
+      } catch (e) {}
+      if (seenAgentDirs.has(resolved)) continue;
+      seenAgentDirs.add(resolved);
+      collectOpenClawAgentMessages(candidate, now, subjectNames, automatedPrompts, anonymized, messages);
     }
   }
 
@@ -837,8 +1010,10 @@ async function collectOpenClawMessages(homeDir, now, subjectNames, automatedProm
 
 function collectClaudeCodeMessages(homeDir, now, subjectNames, automatedPrompts, anonymized) {
   const messages = [];
-  const projectsDir = path.join(homeDir, '.claude/projects');
-  if (!fs.existsSync(projectsDir)) return messages;
+  const claudeDir = resolveClaudeDir(homeDir);
+  if (!claudeDir) return messages;
+  const projectsDir = path.join(claudeDir, 'projects');
+  if (!statIfAccessible(projectsDir)) return messages;
 
   let projects = [];
   try {
@@ -855,24 +1030,21 @@ function collectClaudeCodeMessages(homeDir, now, subjectNames, automatedPrompts,
     try {
       files = fs.readdirSync(projectPath).filter(f => f.endsWith('.jsonl'));
     } catch (e) {
+      checkAccess(e);
       continue;
     }
 
     for (const file of files) {
       const filePath = path.join(projectPath, file);
-      let stats;
-      try {
-        stats = fs.statSync(filePath);
-      } catch (e) {
-        continue;
-      }
-
+      const stats = statIfAccessible(filePath);
+      if (!stats) continue;
       if (now - stats.mtimeMs > TWENTY_FOUR_HOURS) continue;
 
       let lines = [];
       try {
         lines = fs.readFileSync(filePath, 'utf8').split('\n');
       } catch (e) {
+        checkAccess(e);
         continue;
       }
 
@@ -917,9 +1089,11 @@ function collectClaudeCodeMessages(homeDir, now, subjectNames, automatedPrompts,
 
 function collectCodexMessages(homeDir, now, subjectNames, automatedPrompts, anonymized) {
   const messages = [];
-  const codexDir = process.env.CODEX_HOME || path.join(homeDir, '.codex');
+  const codexDir = process.env.CODEX_HOME && process.env.CODEX_HOME.trim()
+    ? expandHomePath(process.env.CODEX_HOME, homeDir)
+    : path.join(homeDir, '.codex');
   const sessionsDir = path.join(codexDir, 'sessions');
-  if (!fs.existsSync(sessionsDir)) return messages;
+  if (!statIfAccessible(sessionsDir)) return messages;
 
   let files = [];
   try {
@@ -932,19 +1106,15 @@ function collectCodexMessages(homeDir, now, subjectNames, automatedPrompts, anon
   }
 
   for (const filePath of files) {
-    let stats;
-    try {
-      stats = fs.statSync(filePath);
-    } catch (e) {
-      continue;
-    }
-
+    const stats = statIfAccessible(filePath);
+    if (!stats) continue;
     if (now - stats.mtimeMs > TWENTY_FOUR_HOURS) continue;
 
     let lines = [];
     try {
       lines = fs.readFileSync(filePath, 'utf8').split('\n');
     } catch (e) {
+      checkAccess(e);
       continue;
     }
 
@@ -1004,79 +1174,173 @@ function commitLensRepo() {
     return;
   }
 
+  const scopePath = path.join(LENS_DIR, 'SCOPE.json');
+  let savedScopeRaw = fs.existsSync(scopePath) ? fs.readFileSync(scopePath, 'utf8') : null;
+  let scope = null;
   try {
-    const gitignorePath = path.join(LENS_DIR, '.gitignore');
-    const gitignoreContent = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
-    const gitignoreLines = gitignoreContent.split(/\r?\n/).map(l => l.trim());
-    if (!gitignoreLines.includes('TRACE.txt')) {
-      const prefix = gitignoreContent && !gitignoreContent.endsWith('\n') ? '\n' : '';
-      fs.writeFileSync(gitignorePath, `${gitignoreContent}${prefix}TRACE.txt\n`, 'utf8');
-    }
+    if (savedScopeRaw) scope = JSON.parse(savedScopeRaw);
+  } catch (e) {}
 
-    const trackedTrace = execFileSync('git', ['ls-files', '--', 'TRACE.txt'], {
-      cwd: LENS_DIR,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore']
-    }).trim();
+  try {
+    ensureLensGitignore();
 
-    if (trackedTrace) {
-      execFileSync('git', ['rm', '--cached', '--ignore-unmatch', '--', 'TRACE.txt'], {
-        cwd: LENS_DIR,
-        stdio: 'ignore'
+    const trackedLocal = runLensGit(['ls-files', '--', 'TRACE.txt', 'SCOPE.json'], { timeout: 5000 })
+      .split(/\r?\n/)
+      .map(s => s.trim())
+      .filter(Boolean);
+
+    if (trackedLocal.length > 0) {
+      runLensGit(['rm', '--cached', '--ignore-unmatch', '--', ...trackedLocal], {
+        stdio: 'ignore',
+        timeout: 5000
       });
     }
 
     const existingFiles = CANONICAL_LENS_FILES.filter(f => fs.existsSync(path.join(LENS_DIR, f)));
-    const commitTargets = [...(trackedTrace ? ['TRACE.txt'] : []), ...existingFiles];
-    if (commitTargets.length === 0) {
-      return;
-    }
+    const commitTargets = [...trackedLocal, ...existingFiles];
+    const preFetchUpstream = getLensUpstreamSha();
 
-    const status = execFileSync('git', ['status', '--porcelain', '--', ...commitTargets], {
-      cwd: LENS_DIR,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore']
-    }).trim();
+    if (commitTargets.length > 0) {
+      const status = runLensGit(['status', '--porcelain', '--', ...commitTargets], {
+        timeout: 5000
+      }).trim();
 
-    if (!status) {
-      return;
-    }
+      if (status) {
+        const modifiedNodes = [];
+        if (/AXIOM\.ya?ml/i.test(status)) modifiedNodes.push('AXIOM');
+        if (/ETHOS\.ya?ml/i.test(status)) modifiedNodes.push('ETHOS');
+        if (/MODUS\.ya?ml/i.test(status)) modifiedNodes.push('MODUS');
 
-    const modifiedNodes = [];
-    if (/AXIOM\.ya?ml/i.test(status)) modifiedNodes.push('AXIOM');
-    if (/ETHOS\.ya?ml/i.test(status)) modifiedNodes.push('ETHOS');
-    if (/MODUS\.ya?ml/i.test(status)) modifiedNodes.push('MODUS');
+        let commitMsg = 'Distill LENS identity.';
+        if (modifiedNodes.length > 0) {
+          commitMsg = `Distill ${modifiedNodes.join(', ')}.`;
+        }
 
-    let commitMsg = 'Distill LENS identity.';
-    if (modifiedNodes.length > 0) {
-      commitMsg = `Distill ${modifiedNodes.join(', ')}.`;
-    }
-
-    if (existingFiles.length > 0) {
-      execFileSync('git', ['add', '--', ...existingFiles], { cwd: LENS_DIR, stdio: 'ignore' });
-    }
-    execFileSync('git', ['commit', '-m', commitMsg], { cwd: LENS_DIR, stdio: 'ignore' });
-
-    let shouldPush = false;
-    try {
-      const scopePath = path.join(LENS_DIR, 'SCOPE.json');
-      if (fs.existsSync(scopePath)) {
-        const scope = JSON.parse(fs.readFileSync(scopePath, 'utf8'));
-        shouldPush = scope?.meta?.push === true;
+        if (existingFiles.length > 0) {
+          runLensGit(['add', '--', ...existingFiles], { stdio: 'ignore', timeout: 5000 });
+        }
+        runLensGit(['commit', '-m', commitMsg], { stdio: 'ignore', timeout: 5000 });
       }
-    } catch (scopeErr) {}
+    }
 
-    if (shouldPush) {
+    if (savedScopeRaw) writeFileIfChanged(scopePath, savedScopeRaw);
+
+    const shouldPush = scope?.meta?.push === true;
+    if (!shouldPush) {
+      return;
+    }
+
+    if (!preFetchUpstream) {
       try {
-        execFileSync('git', ['push'], { cwd: LENS_DIR, stdio: 'ignore' });
+        const remotes = runLensGit(['remote'], { timeout: 5000 })
+          .split(/\r?\n/)
+          .map(r => r.trim())
+          .filter(Boolean);
+        if (remotes.includes('origin')) {
+          runLensGit(['push', '-u', 'origin', 'HEAD'], { stdio: 'ignore', timeout: 15000 });
+        } else if (remotes.length > 0) {
+          runLensGit(['push', '-u', remotes[0], 'HEAD'], { stdio: 'ignore', timeout: 15000 });
+        }
+      } catch (pushErr) {}
+      return;
+    }
+
+    try {
+      runLensGit(['fetch', '--quiet'], { stdio: 'ignore', timeout: 15000 });
+    } catch (fetchErr) {
+      return;
+    }
+
+    const postFetchUpstream = getLensUpstreamSha();
+    const headSha = runLensGit(['rev-parse', 'HEAD'], { timeout: 5000 }).trim();
+
+    let traceFresh = false;
+    try {
+      const traceStats = fs.statSync(path.join(LENS_DIR, 'TRACE.txt'));
+      traceFresh = traceStats.size > 0 && (Date.now() - traceStats.mtimeMs) < FRESH_TRACE_WINDOW;
+    } catch (traceErr) {}
+
+    const remoteMovedDuringRun = Boolean(
+      preFetchUpstream &&
+      postFetchUpstream &&
+      preFetchUpstream !== postFetchUpstream
+    );
+
+    if (remoteMovedDuringRun && traceFresh && scope) {
+      const nextOffset = (normalizeOffset(scope.distillation?.offset) + 1) % 6;
+      scope.distillation = {
+        ...(scope.distillation || {}),
+        offset: nextOffset
+      };
+      savedScopeRaw = JSON.stringify(scope, null, 2) + '\n';
+      fs.writeFileSync(scopePath, savedScopeRaw, 'utf8');
+      bootstrap(true);
+    }
+
+    if (!postFetchUpstream || headSha === postFetchUpstream) {
+      return;
+    }
+
+    let isAncestor = false;
+    try {
+      runLensGit(['merge-base', '--is-ancestor', postFetchUpstream, headSha], {
+        stdio: 'ignore',
+        timeout: 5000
+      });
+      isAncestor = true;
+    } catch (ancErr) {
+      isAncestor = false;
+    }
+
+    if (isAncestor) {
+      try {
+        runLensGit(['push'], { stdio: 'ignore', timeout: 15000 });
+      } catch (pushErr) {}
+      return;
+    }
+
+    let rebasedCleanly = false;
+    try {
+      runLensGit(['rebase', postFetchUpstream], { stdio: 'ignore', timeout: 15000 });
+      rebasedCleanly = true;
+    } catch (rebaseErr) {
+      try {
+        runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
+      } catch (abortErr) {}
+
+      try {
+        runLensGit(['rebase', '-X', 'theirs', postFetchUpstream], { stdio: 'ignore', timeout: 15000 });
+        rebasedCleanly = true;
+      } catch (fallbackErr) {
+        try {
+          runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
+        } catch (abortErr2) {}
+      }
+    }
+
+    if (savedScopeRaw) writeFileIfChanged(scopePath, savedScopeRaw);
+    ensureLensGitignore();
+
+    if (rebasedCleanly) {
+      try {
+        runLensGit(['push'], { stdio: 'ignore', timeout: 15000 });
       } catch (pushErr) {}
     }
   } catch (err) {
     checkAccess(err);
+  } finally {
+    if (savedScopeRaw) {
+      try {
+        writeFileIfChanged(scopePath, savedScopeRaw);
+      } catch (restoreErr) {}
+    }
+    try {
+      ensureLensGitignore();
+    } catch (ignoreErr) {}
   }
 }
 
-async function distillation() {
+function distillation() {
   const { scope } = preflight('distillation');
 
   const outputFile = path.join(LENS_DIR, 'TRACE.txt');
@@ -1095,8 +1359,8 @@ async function distillation() {
   const automationMeta = collectAutomationMetadata(homeDir);
 
   const rawMessages = [
-    ...(enabledSources.has('antigravity') ? await collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, anonymized) : []),
-    ...(enabledSources.has('openclaw') ? await collectOpenClawMessages(homeDir, now, subjectNames, automationMeta.automatedPrompts, anonymized) : []),
+    ...(enabledSources.has('antigravity') ? collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, anonymized) : []),
+    ...(enabledSources.has('openclaw') ? collectOpenClawMessages(homeDir, now, subjectNames, automationMeta.automatedPrompts, anonymized) : []),
     ...(enabledSources.has('claude') ? collectClaudeCodeMessages(homeDir, now, subjectNames, automationMeta.automatedPrompts, anonymized) : []),
     ...(enabledSources.has('codex') ? collectCodexMessages(homeDir, now, subjectNames, automationMeta.automatedPrompts, anonymized) : [])
   ];
