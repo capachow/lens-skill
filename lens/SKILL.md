@@ -8,30 +8,57 @@ permissions:
   - cron
   - network
 metadata:
-  {
-    "openclaw": {
-      "emoji": "🧐",
-      "requires": {
-        "bins": ["node"]
-      },
-      "envVars": [
-        { "name": "HOME", "required": false, "description": "User home directory for ~/.lens and local agent transcripts." },
-        { "name": "OPENCLAW_HOME", "required": false, "description": "Optional custom OpenClaw home directory." },
-        { "name": "OPENCLAW_STATE_DIR", "required": false, "description": "Optional custom OpenClaw runtime state directory." },
-        { "name": "OPENCLAW_CONFIG_PATH", "required": false, "description": "Optional custom path to openclaw.json." },
-        { "name": "OPENCLAW_WORKSPACE_DIR", "required": false, "description": "Optional active OpenClaw workspace directory." },
-        { "name": "OPENCLAW_CRON_LIST", "required": false, "description": "Optional JSON snapshot of registered OpenClaw cron jobs." },
-        { "name": "CLAUDE_CONFIG_DIR", "required": false, "description": "Optional custom Claude Code configuration directory." },
-        { "name": "CODEX_HOME", "required": false, "description": "Optional custom OpenAI Codex CLI home directory." },
-        { "name": "ANTIGRAVITY_AGENT", "required": false, "description": "Optional Google Antigravity runtime marker." },
-        { "name": "ANTIGRAVITY_CLI_ALIAS", "required": false, "description": "Optional Google Antigravity CLI marker." },
-        { "name": "CLAUDECODE", "required": false, "description": "Optional Claude Code runtime marker." },
-        { "name": "CLAUDE_CODE_ENTRYPOINT", "required": false, "description": "Optional Claude Code entrypoint marker." },
-        { "name": "CODEX_SANDBOX", "required": false, "description": "Optional OpenAI Codex sandbox marker." },
-        { "name": "CODEX_THREAD_ID", "required": false, "description": "Optional OpenAI Codex thread marker." }
-      ]
-    }
-  }
+  openclaw:
+    emoji: "🧐"
+    requires:
+      bins:
+        - node
+    envVars:
+      - name: HOME
+        required: false
+        description: User home directory for ~/.lens and local agent transcripts.
+      - name: OPENCLAW_HOME
+        required: false
+        description: Optional custom OpenClaw home directory.
+      - name: OPENCLAW_STATE_DIR
+        required: false
+        description: Optional custom OpenClaw runtime state directory.
+      - name: OPENCLAW_CONFIG_PATH
+        required: false
+        description: Optional custom path to openclaw.json.
+      - name: OPENCLAW_WORKSPACE_DIR
+        required: false
+        description: Optional active OpenClaw workspace directory.
+      - name: OPENCLAW_PROFILE
+        required: false
+        description: Optional OpenClaw profile name.
+      - name: OPENCLAW_CRON_LIST
+        required: false
+        description: Optional JSON snapshot of registered OpenClaw cron jobs.
+      - name: CLAUDE_CONFIG_DIR
+        required: false
+        description: Optional custom Claude Code configuration directory.
+      - name: CODEX_HOME
+        required: false
+        description: Optional custom OpenAI Codex CLI home directory.
+      - name: ANTIGRAVITY_AGENT
+        required: false
+        description: Optional Google Antigravity runtime marker.
+      - name: ANTIGRAVITY_CLI_ALIAS
+        required: false
+        description: Optional Google Antigravity CLI marker.
+      - name: CLAUDECODE
+        required: false
+        description: Optional Claude Code runtime marker.
+      - name: CLAUDE_CODE_ENTRYPOINT
+        required: false
+        description: Optional Claude Code entrypoint marker.
+      - name: CODEX_SANDBOX
+        required: false
+        description: Optional OpenAI Codex sandbox marker.
+      - name: CODEX_THREAD_ID
+        required: false
+        description: Optional OpenAI Codex thread marker.
 ---
 
 # LENS

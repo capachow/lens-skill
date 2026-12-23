@@ -107,7 +107,7 @@ How nightly distillation (`0 3 * * *` by default, shifted by `distillation.offse
   3. **System `crontab` (optional):** If you only use a terminal CLI and want unattended 3:00 AM distillation, add the preflight check to `crontab -e` so a model only runs when `distillation.js` outputs `DISTILLATION_READY`:
      * **Claude Code:**
        ```bash
-       0 3 * * * node /abs/path/to/lens/scripts/distillation.js | grep -q DISTILLATION_READY && claude -p "Read /abs/path/to/lens/prompts/distillation.md and follow it strictly." --allowedTools "Read,Edit,Write,Bash"
+       0 3 * * * node /abs/path/to/lens/scripts/distillation.js | grep -q DISTILLATION_READY && claude -p "Read /abs/path/to/lens/prompts/distillation.md and follow it strictly." --add-dir "$HOME/.lens" --add-dir "/abs/path/to/lens" --allowedTools "Read,Edit,Write,Bash"
        ```
      * **OpenAI Codex CLI:**
        ```bash
