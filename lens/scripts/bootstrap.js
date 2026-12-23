@@ -721,8 +721,7 @@ export function writeFileIfChanged(filePath, content) {
 }
 
 export function ensureLensGitignore(lensDir = LENS_DIR) {
-  const gitDir = path.join(lensDir, '.git');
-  if (!fs.existsSync(gitDir)) return;
+  if (!fs.existsSync(lensDir)) return;
 
   const gitignorePath = path.join(lensDir, '.gitignore');
   const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';

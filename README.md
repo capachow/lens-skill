@@ -10,7 +10,7 @@ Most AI output fails because it neither thinks how you think nor writes how you 
 
 Style without judgment is just hollow mimicry, and facts without style read like a robot reciting your resume. LENS separates what is true about your life (`AXIOM`), how you weigh trade-offs (`ETHOS`), and how you actually phrase things (`MODUS`) so your agent reasons through your compass before speaking in your voice.
 
-Identity also should not be a second job to maintain. LENS models one person—you—with no multi-user profiles, persona switchers, or opaque vector databases. It runs natively across **Google Antigravity**, **OpenClaw**, **Claude Code**, and **OpenAI Codex** through the universal `SKILL.md` standard, and syncs across your machines through Git so every tool and device you work on helps evolve one shared LENS.
+Identity also should not be a second job to maintain. LENS models a single person (you), with no multi-user profiles, persona switchers, or opaque vector databases. It runs natively across **Google Antigravity**, **OpenClaw**, **Claude Code**, and **OpenAI Codex** through the universal `SKILL.md` standard, and syncs across your machines through Git so every tool and device you work on helps evolve one shared LENS.
 
 ## The Trinity Nodes
 
@@ -40,6 +40,7 @@ Your private identity files live in `~/.lens/` in your home directory, completel
 
 ```text
 ~/.lens/
+├── .gitignore
 ├── AXIOM.yaml
 ├── ETHOS.yaml
 ├── MODUS.yaml
@@ -74,7 +75,7 @@ lens-skill/
 
 ## How It Evolves
 
-Behind the scenes, `scripts/distillation.js` acts as a zero-token preflight harvester. It collects your recent messages from the last 24 hours across **Google Antigravity**, **OpenClaw**, **Claude Code**, and **OpenAI Codex**—filtering out assistant replies, background automations, subagents, group chats, voice transcripts, code blocks, and pasted content before `~/.lens/TRACE.txt` is written. If you have not chatted recently, it exits silently (`TRACE_EMPTY`) without waking a model or burning tokens.
+Behind the scenes, `scripts/distillation.js` acts as a zero-token preflight harvester. It collects your recent messages from the last 24 hours across **Google Antigravity**, **OpenClaw**, **Claude Code**, and **OpenAI Codex**, filtering out assistant replies, background automations, subagents, group chats, voice transcripts, code blocks, and pasted content before `~/.lens/TRACE.txt` is written. If you have not chatted recently, it exits silently (`TRACE_EMPTY`) without waking a model or burning tokens.
 
 When new messages exist, `prompts/distillation.md` discards rapid bot commands (*"run the build"*) and one-off project tasks so only signals that would still hold true if you switched projects tomorrow make it into your YAML nodes.
 
@@ -82,14 +83,14 @@ To fill in blind spots that normal work sessions do not surface, `prompts/interv
 
 ## Installation & Onboarding
 
-Requires **Node.js `22.15.0+`** (zero external npm dependencies—no `npm install` needed).
+Requires **Node.js `22.15.0+`** (zero external npm dependencies, so no `npm install` is needed).
 
 ### 1. Run Bootstrap
 ```bash
 node lens/scripts/bootstrap.js
 ```
 Running `bootstrap.js` handles the local setup automatically:
-1. Initializes `~/.lens/` (`AXIOM.yaml`, `ETHOS.yaml`, `MODUS.yaml`, `README.md`, `SCOPE.json`, `TRACE.txt`), or leaves your existing `~/.lens/` untouched if you already cloned your identity repo from Git.
+1. Initializes `~/.lens/` (`.gitignore`, `AXIOM.yaml`, `ETHOS.yaml`, `MODUS.yaml`, `README.md`, `SCOPE.json`, `TRACE.txt`), or leaves your existing `~/.lens/` untouched if you already cloned your identity repo from Git.
 2. Detects installed agent platforms and links the skill into each one:
    * **Google Antigravity:** `~/.gemini/config/skills/lens` (unless already registered in `~/.gemini/config/skills.json`)
    * **OpenClaw:** `<workspace>/skills/lens` or `~/.openclaw/skills/lens` (via `~/.openclaw/openclaw.json`, or install via [ClawHub](https://clawhub.ai/capachow/lens))
@@ -118,14 +119,14 @@ How nightly distillation (`0 3 * * *` by default, shifted by `distillation.offse
 
 ### 3. Syncing Across Machines (Optional)
 
-If you work across more than one machine—such as a Mac workstation and a Linux OpenClaw server, or two laptops—you can back `~/.lens/` with a private Git repository so every machine contributes to and shares the same LENS:
+If you work across more than one machine (such as a Mac workstation and a Linux OpenClaw server, or two laptops), you can back `~/.lens/` with a private Git repository so every machine contributes to and shares the same LENS:
 
 ```bash
 git clone <your-private-lens-repo-url> ~/.lens
 node lens/scripts/bootstrap.js
 ```
 
-Set `"push": true` in `~/.lens/SCOPE.json` on each machine you want synced (and set `"interview.runner": "none"` on secondary machines if you only want one device asking calibration questions). Only your distilled identity files (`AXIOM.yaml`, `ETHOS.yaml`, `MODUS.yaml`, and `README.md`) are tracked in Git—`SCOPE.json` and `TRACE.txt` stay local on each machine so different devices can run their own tools and schedules independently. Before each run, LENS pulls the latest remote updates, and if two machines ever run distillation at the same hour, the trailing machine automatically shifts its local `distillation.offset` by an hour so future runs stay out of each other's way.
+Set `"push": true` in `~/.lens/SCOPE.json` on each machine you want synced (and set `"interview.runner": "none"` on secondary machines if you only want one device asking calibration questions). Only your distilled identity files (`AXIOM.yaml`, `ETHOS.yaml`, `MODUS.yaml`, and `README.md`) are tracked in Git. `SCOPE.json` and `TRACE.txt` stay local on each machine so different devices can run their own tools and schedules independently. Before each run, LENS pulls the latest remote updates, and if two machines ever run distillation at the same hour, the trailing machine automatically shifts its local `distillation.offset` by an hour so future runs stay out of each other's way.
 
 ## Privacy & Security
 

@@ -10,7 +10,7 @@ These rules govern agentic development on the `lens-skill` repository:
 3. **Agent-Agnostic Skill (`lens/`):**
    - Keep `lens/SKILL.md`, `lens/prompts/`, `lens/references/`, and `lens/scripts/` universal across Google Antigravity, OpenClaw, Claude Code, and OpenAI Codex.
    - Always resolve skill paths via `fs.realpathSync(fileURLToPath(import.meta.url))` and `LENS_DIR` to `~/.lens/` (`path.join(HOME_DIR, '.lens')`) in `bootstrap.js`.
-   - Keep `TRACE.txt` harvesting in `distillation.js` strictly limited to the user's own authored input—prefer over-stripping ambiguous, pasted, or automated content over risking contamination.
+   - Keep `TRACE.txt` harvesting in `distillation.js` strictly limited to the user's own authored input, preferring over-stripping ambiguous, pasted, or automated content over risking contamination.
 4. **Code & Versioning Standards:**
    - `lens/package.json` is the single source of truth for the LENS version and Node.js engine floor (`>=22.15.0`).
    - Native Node.js ESM (`import`/`export`) with zero external npm dependencies.
