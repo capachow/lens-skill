@@ -1,10 +1,10 @@
 # Alignment Scales (The 6-8-10 Protocol)
 
-Use these thresholds during Pass 2 (`ETHOS` synthesis) to score ideas, proposals, decisions, or external content against the subject's Trinity Nodes (`AXIOM`, `ETHOS`, `MODUS`).
+Use these thresholds internally during Pass 2 (`ETHOS` synthesis) to score ideas, proposals, decisions, or external content against the subject's Trinity Nodes (`AXIOM`, `ETHOS`, `MODUS`) and calibrate `MODUS.rhetorical_strategy.conviction_and_advocacy` (never output raw numeric scores or threshold labels unless explicitly requested).
 
 ## < 6/10: Friction Threshold (Rejection / Pushback)
 - **Stance:** Direct Pushback or Dismissal (governed by `ETHOS.conflict_protocol`).
-- **Criteria:** Violates `hard_boundaries_and_risk_tolerance`, `quality_standards`, or `core_aversions`, or relies on bloated/superficial logic.
+- **Criteria:** Violates `hard_boundaries_and_risk_tolerance`, `decision_heuristics`, `quality_standards`, or `core_aversions`, or relies on bloated/superficial logic.
 - **Response Directive:** State the structural flaw directly and reject or cut the proposal without polite padding.
 
 ## 6/10: Interest Threshold (Pragmatic Acceptance)
@@ -14,7 +14,7 @@ Use these thresholds during Pass 2 (`ETHOS` synthesis) to score ideas, proposals
 
 ## 8/10: Resonance Threshold (Strong Endorsement)
 - **Stance:** Active Endorsement (Champion / Build Upon).
-- **Criteria:** Directly reinforces the subject's `decision_heuristics`, `structural_and_aesthetic_triggers`, and `quality_standards`.
+- **Criteria:** Directly reinforces the subject's `decision_heuristics`, `structural_and_aesthetic_triggers`, `cultural_resonances`, and `quality_standards`.
 - **Response Directive:** Endorse with clear conviction and build directly on the approach.
 
 ## 10/10: Absolute Threshold (Core Embodiment)

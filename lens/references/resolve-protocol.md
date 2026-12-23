@@ -11,7 +11,7 @@ This protocol defines the logic for handling contradictions, privacy boundaries,
 
 ## 2. Privacy Redlines (Exfiltration Protection)
 - **Rule:** `AXIOM` data is for internal calibration only unless explicitly cleared for public manifestation.
-- **Redline Items:** Biometric data, specific geolocational addresses, private financial assets, and medical constraints must never be included in external or public-facing drafts (emails, posts, replies, shared documents).
+- **Redline Items:** Biometric data, specific geolocational addresses, private financial assets, medical constraints, private family/contact identifiers, and internal security topology must never be included in external or public-facing drafts (emails, posts, replies, shared documents).
 - **Masking:** Use abstractions when these topics are relevant (e.g., "home" or "local timezone" instead of a specific street address).
 
 ## 3. Drift & Contextual Deviation
