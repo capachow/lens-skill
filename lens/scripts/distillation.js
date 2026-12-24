@@ -35,6 +35,11 @@ import {
 
 const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
 const FRESH_TRACE_WINDOW = 15 * 60 * 1000;
+const CURRENT_UID = typeof process.getuid === 'function' ? process.getuid() : null;
+
+function isOwnedByCurrentUser(stats) {
+  return Boolean(stats && (CURRENT_UID === null || stats.uid === CURRENT_UID));
+}
 
 const SYSTEM_PATTERNS = [
   '<<<BEGIN_UNTRUSTED_CHILD_RESULT>>>',
@@ -819,7 +824,7 @@ function readSidecarConfigPrompt(cfgPath, registerPrompt) {
   }
 }
 
-function collectAutomationMetadata(homeDir) {
+function collectAutomationMetadata(homeDir, enabledSources = new Set(DEFAULT_SOURCES)) {
   const automatedPrompts = new Set();
   const automatedPromptRegexes = [];
   const seenTemplatePatterns = new Set();
@@ -828,6 +833,7 @@ function collectAutomationMetadata(homeDir) {
   const interviewSidecarConvIds = new Set();
   const sendMessageStepPositiveConvIds = new Set();
   const codexNonHumanThreadIds = new Set();
+  let openclawConfig = null;
 
   const registerPrompt = prompt => {
     if (typeof prompt !== 'string') return;
@@ -850,60 +856,64 @@ function collectAutomationMetadata(homeDir) {
     }
   };
 
-  const sidecarsConfigDir = path.join(homeDir, '.gemini/config/sidecars');
-  if (statIfAccessible(sidecarsConfigDir)) {
-    try {
-      const entries = fs.readdirSync(sidecarsConfigDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!isDirOrSymlinkDir(sidecarsConfigDir, entry)) continue;
-        sidecarIds.add(entry.name);
-        readSidecarConfigPrompt(path.join(sidecarsConfigDir, entry.name, 'sidecar.json'), registerPrompt);
+  if (enabledSources.has('antigravity')) {
+    const sidecarsConfigDir = path.join(homeDir, '.gemini/config/sidecars');
+    if (statIfAccessible(sidecarsConfigDir)) {
+      try {
+        const entries = fs.readdirSync(sidecarsConfigDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!isDirOrSymlinkDir(sidecarsConfigDir, entry)) continue;
+          sidecarIds.add(entry.name);
+          readSidecarConfigPrompt(path.join(sidecarsConfigDir, entry.name, 'sidecar.json'), registerPrompt);
+        }
+      } catch (e) {
+        checkAccess(e);
       }
-    } catch (e) {
-      checkAccess(e);
+    }
+
+    const pluginsConfigDir = path.join(homeDir, '.gemini/config/plugins');
+    if (statIfAccessible(pluginsConfigDir)) {
+      try {
+        const plugins = fs.readdirSync(pluginsConfigDir, { withFileTypes: true });
+        for (const plugin of plugins) {
+          if (!isDirOrSymlinkDir(pluginsConfigDir, plugin)) continue;
+          const pluginSidecarsDir = path.join(pluginsConfigDir, plugin.name, 'sidecars');
+          if (!statIfAccessible(pluginSidecarsDir)) continue;
+          const scEntries = fs.readdirSync(pluginSidecarsDir, { withFileTypes: true });
+          for (const sc of scEntries) {
+            if (!isDirOrSymlinkDir(pluginSidecarsDir, sc)) continue;
+            sidecarIds.add(`${plugin.name}/${sc.name}`);
+            sidecarIds.add(sc.name);
+            readSidecarConfigPrompt(path.join(pluginSidecarsDir, sc.name, 'sidecar.json'), registerPrompt);
+          }
+        }
+      } catch (e) {
+        checkAccess(e);
+      }
     }
   }
 
-  const pluginsConfigDir = path.join(homeDir, '.gemini/config/plugins');
-  if (statIfAccessible(pluginsConfigDir)) {
-    try {
-      const plugins = fs.readdirSync(pluginsConfigDir, { withFileTypes: true });
-      for (const plugin of plugins) {
-        if (!isDirOrSymlinkDir(pluginsConfigDir, plugin)) continue;
-        const pluginSidecarsDir = path.join(pluginsConfigDir, plugin.name, 'sidecars');
-        if (!statIfAccessible(pluginSidecarsDir)) continue;
-        const scEntries = fs.readdirSync(pluginSidecarsDir, { withFileTypes: true });
-        for (const sc of scEntries) {
-          if (!isDirOrSymlinkDir(pluginSidecarsDir, sc)) continue;
-          sidecarIds.add(`${plugin.name}/${sc.name}`);
-          sidecarIds.add(sc.name);
-          readSidecarConfigPrompt(path.join(pluginSidecarsDir, sc.name, 'sidecar.json'), registerPrompt);
+  if (enabledSources.has('openclaw')) {
+    openclawConfig = readOpenClawConfig(homeDir);
+    if (typeof openclawConfig?.agents?.defaults?.heartbeat?.prompt === 'string') {
+      registerPrompt(openclawConfig.agents.defaults.heartbeat.prompt);
+    }
+    if (Array.isArray(openclawConfig?.agents?.list)) {
+      for (const agent of openclawConfig.agents.list) {
+        if (typeof agent?.heartbeat?.prompt === 'string') {
+          registerPrompt(agent.heartbeat.prompt);
         }
       }
-    } catch (e) {
-      checkAccess(e);
+    }
+
+    const cronState = readOpenClawCronJobs(homeDir, openclawConfig);
+    for (const job of (cronState.allJobs || cronState.jobs)) {
+      registerPrompt(job?.payload?.message || job?.payload?.text || job?.message || job?.text);
     }
   }
 
-  const openclawConfig = readOpenClawConfig(homeDir);
-  if (typeof openclawConfig?.agents?.defaults?.heartbeat?.prompt === 'string') {
-    registerPrompt(openclawConfig.agents.defaults.heartbeat.prompt);
-  }
-  if (Array.isArray(openclawConfig?.agents?.list)) {
-    for (const agent of openclawConfig.agents.list) {
-      if (typeof agent?.heartbeat?.prompt === 'string') {
-        registerPrompt(agent.heartbeat.prompt);
-      }
-    }
-  }
-
-  const cronState = readOpenClawCronJobs(homeDir, openclawConfig);
-  for (const job of (cronState.allJobs || cronState.jobs)) {
-    registerPrompt(job?.payload?.message || job?.payload?.text || job?.message || job?.text);
-  }
-
-  const codexDir = resolveCodexDir(homeDir);
-  if (codexDir && statIfAccessible(codexDir)) {
+  const codexDir = enabledSources.has('codex') ? resolveCodexDir(homeDir) : '';
+  if (codexDir && statIfAccessible(codexDir) && statIfAccessible(path.join(codexDir, 'sessions'))) {
     const automationsDir = path.join(codexDir, 'automations');
     if (statIfAccessible(automationsDir)) {
       try {
@@ -1023,6 +1033,7 @@ function collectAutomationMetadata(homeDir) {
     interviewSidecarConvIds,
     sendMessageStepPositiveConvIds,
     codexNonHumanThreadIds,
+    openclawConfig,
     registerPrompt
   };
 }
@@ -1030,13 +1041,13 @@ function collectAutomationMetadata(homeDir) {
 function statTranscript(logsDir) {
   const fullPath = path.join(logsDir, 'transcript_full.jsonl');
   const fullStats = statIfAccessible(fullPath);
-  if (fullStats) {
+  if (isOwnedByCurrentUser(fullStats)) {
     return { targetPath: fullPath, stats: fullStats };
   }
 
   const compactPath = path.join(logsDir, 'transcript.jsonl');
   const compactStats = statIfAccessible(compactPath);
-  if (compactStats) {
+  if (isOwnedByCurrentUser(compactStats)) {
     return { targetPath: compactPath, stats: compactStats };
   }
 
@@ -1337,6 +1348,416 @@ function collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, 
   return messages;
 }
 
+const LOCAL_OPENCLAW_SURFACE_REGEX = /^(?:openclaw-(?:control-ui|tui|cli|macos|ios|android|desktop)|control-ui|webchat|web-ui|webui|tui|cli|terminal|console|desktop|macos|ios|android|local|operator)$/i;
+
+const KNOWN_EXTERNAL_OPENCLAW_CHANNELS = new Set([
+  'telegram',
+  'whatsapp',
+  'discord',
+  'slack',
+  'signal',
+  'imessage',
+  'bluebubbles',
+  'matrix',
+  'msteams',
+  'googlechat',
+  'feishu',
+  'line',
+  'mattermost',
+  'zalo',
+  'zalouser',
+  'irc',
+  'nostr',
+  'twitch',
+  'nextcloud-talk',
+  'tlon',
+  'synology-chat',
+  'wechat',
+  'wecom'
+]);
+
+const ROUTING_PEER_PREFIX_REGEX = /^(?:user|dm|direct|peer|id|pk|u)$/i;
+
+const OPENCLAW_CHANNEL_ALIASES = {
+  tg: 'telegram',
+  wa: 'whatsapp',
+  teams: 'msteams',
+  'ms-teams': 'msteams',
+  'google-chat': 'googlechat',
+  gchat: 'googlechat',
+  lark: 'feishu',
+  nextcloud: 'nextcloud-talk',
+  synology: 'synology-chat'
+};
+
+function normalizeOpenClawChannel(raw) {
+  if (typeof raw !== 'string') return '';
+  const lower = raw.trim().toLowerCase().replace(/\s+/g, '-');
+  return lower ? (OPENCLAW_CHANNEL_ALIASES[lower] || lower) : '';
+}
+
+function isExternalOpenClawChannel(rawChannel, ownerPolicy = null) {
+  const ch = normalizeOpenClawChannel(rawChannel);
+  if (!ch || LOCAL_OPENCLAW_SURFACE_REGEX.test(ch)) return false;
+  return KNOWN_EXTERNAL_OPENCLAW_CHANNELS.has(ch) || Boolean(ownerPolicy?.configuredChannels?.has(ch));
+}
+
+function mergeOpenClawPeerClusters(clusters, tokens) {
+  const cleanTokens = tokens.filter(t => typeof t === 'string' && t.length > 0);
+  if (cleanTokens.length === 0) return;
+
+  const matchedIndices = [];
+  for (let i = 0; i < clusters.length; i++) {
+    if (cleanTokens.some(t => clusters[i].has(t))) {
+      matchedIndices.push(i);
+    }
+  }
+
+  if (matchedIndices.length === 0) {
+    clusters.push(new Set(cleanTokens));
+    return;
+  }
+
+  const primary = clusters[matchedIndices[0]];
+  for (const t of cleanTokens) primary.add(t);
+  for (let k = matchedIndices.length - 1; k >= 1; k--) {
+    const idx = matchedIndices[k];
+    for (const t of clusters[idx]) primary.add(t);
+    clusters.splice(idx, 1);
+  }
+}
+
+function parseOpenClawPeerSpec(rawVal, defaultChannel = '', ownerPolicy = null) {
+  let str = '';
+  if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+    str = String(rawVal);
+  } else if (typeof rawVal === 'string') {
+    str = rawVal.trim();
+  }
+  if (!str) return null;
+
+  let inferredChannel = normalizeOpenClawChannel(defaultChannel);
+  if (str === '*') {
+    return { wildcard: true, isLocal: false, channel: inferredChannel, tokens: [] };
+  }
+  if (LOCAL_OPENCLAW_SURFACE_REGEX.test(str)) {
+    return { wildcard: false, isLocal: true, channel: '', tokens: [] };
+  }
+
+  let cur = str;
+  for (let depth = 0; depth < 4; depth++) {
+    const colonIdx = cur.indexOf(':');
+    if (colonIdx <= 0 || colonIdx >= cur.length - 1) break;
+    const prefix = cur.slice(0, colonIdx).trim();
+    const rest = cur.slice(colonIdx + 1).trim();
+    if (!rest) break;
+    if (ROUTING_PEER_PREFIX_REGEX.test(prefix)) {
+      cur = rest;
+      continue;
+    }
+    if (isExternalOpenClawChannel(prefix, ownerPolicy)) {
+      if (!inferredChannel) inferredChannel = normalizeOpenClawChannel(prefix);
+      cur = rest;
+      continue;
+    }
+    break;
+  }
+
+  if (cur === '*') {
+    return { wildcard: true, isLocal: false, channel: inferredChannel, tokens: [] };
+  }
+  if (LOCAL_OPENCLAW_SURFACE_REGEX.test(cur)) {
+    return { wildcard: false, isLocal: true, channel: '', tokens: [] };
+  }
+
+  if (/@(?:s\.whatsapp\.net|c\.us|lid)$/i.test(cur)) {
+    cur = cur.replace(/@(?:s\.whatsapp\.net|c\.us|lid)$/i, '');
+    if (!inferredChannel) inferredChannel = 'whatsapp';
+  }
+
+  const cleaned = cur.trim();
+  const lower = cleaned.toLowerCase().replace(/^@+/, '').trim();
+  if (!lower) return null;
+  if (lower === '*') {
+    return { wildcard: true, isLocal: false, channel: inferredChannel, tokens: [] };
+  }
+
+  const tokens = [lower];
+  const discordZero = lower.match(/^([a-z0-9_.-]{2,32})#0$/);
+  if (discordZero) tokens.push(discordZero[1]);
+
+  if (/^\+?[\d\s().-]{7,20}$/.test(cleaned)) {
+    const digits = cleaned.replace(/\D/g, '');
+    if (digits.length >= 7) {
+      const isPhoneChannel = inferredChannel === 'whatsapp' || inferredChannel === 'signal' || inferredChannel === 'imessage' || inferredChannel === 'bluebubbles';
+      if (cleaned.startsWith('+') || /[\s().-]/.test(cleaned) || isPhoneChannel) {
+        tokens.push(digits);
+        tokens.push(`+${digits}`);
+      }
+    }
+  }
+
+  return {
+    wildcard: false,
+    isLocal: false,
+    channel: inferredChannel,
+    tokens: [...new Set(tokens)]
+  };
+}
+
+function parseOpenClawDmSessionKey(rawKey, ownerPolicy = null) {
+  if (typeof rawKey !== 'string') return null;
+  const trimmed = rawKey.trim().replace(/(?::(?:topic|thread):[^:]+)+$/i, '');
+  if (!trimmed || /^(?:agent:[^:]+:)?main$/i.test(trimmed)) return null;
+
+  const perPeerMatch = trimmed.match(/^agent:[^:]+:(?:direct|dm):(.+)$/i);
+  if (perPeerMatch) {
+    const spec = parseOpenClawPeerSpec(perPeerMatch[1], '', ownerPolicy);
+    if (spec && !spec.isLocal && !spec.wildcard && spec.tokens.length > 0) {
+      return { channel: spec.channel, tokens: spec.tokens };
+    }
+    return null;
+  }
+
+  const channelPeerMatch = trimmed.match(/^(?:agent:[^:]+:)?([a-z0-9_-]+):(?:[^:]+:)?(?:direct|dm):(.+)$/i);
+  if (channelPeerMatch && isExternalOpenClawChannel(channelPeerMatch[1], ownerPolicy)) {
+    const ch = normalizeOpenClawChannel(channelPeerMatch[1]);
+    const spec = parseOpenClawPeerSpec(channelPeerMatch[2], ch, ownerPolicy);
+    if (spec && !spec.isLocal && !spec.wildcard && spec.tokens.length > 0) {
+      return { channel: spec.channel || ch, tokens: spec.tokens };
+    }
+  }
+
+  const prefixDmMatch = trimmed.match(/^(?:direct|dm):([a-z0-9_-]+):(.+)$/i);
+  if (prefixDmMatch && isExternalOpenClawChannel(prefixDmMatch[1], ownerPolicy)) {
+    const ch = normalizeOpenClawChannel(prefixDmMatch[1]);
+    const spec = parseOpenClawPeerSpec(prefixDmMatch[2], ch, ownerPolicy);
+    if (spec && !spec.isLocal && !spec.wildcard && spec.tokens.length > 0) {
+      return { channel: spec.channel || ch, tokens: spec.tokens };
+    }
+  }
+
+  return null;
+}
+
+function resolveCredentialFileChannel(rawPrefix, ownerPolicy) {
+  const lower = rawPrefix.trim().toLowerCase();
+  if (isExternalOpenClawChannel(lower, ownerPolicy)) {
+    return normalizeOpenClawChannel(lower);
+  }
+  for (const multiWord of ['nextcloud-talk', 'synology-chat', 'google-chat', 'ms-teams']) {
+    if (lower === multiWord || lower.startsWith(`${multiWord}-`)) {
+      return normalizeOpenClawChannel(multiWord);
+    }
+  }
+  if (ownerPolicy?.configuredChannels) {
+    for (const cfgCh of ownerPolicy.configuredChannels) {
+      if (lower === cfgCh || lower.startsWith(`${cfgCh}-`)) return cfgCh;
+    }
+  }
+  const firstSeg = lower.split('-')[0];
+  return isExternalOpenClawChannel(firstSeg, ownerPolicy) ? normalizeOpenClawChannel(firstSeg) : '';
+}
+
+function buildOpenClawOwnerPolicy(openclawConfig, roots) {
+  const policy = {
+    configuredChannels: new Set(),
+    explicitGlobalOwners: new Set(),
+    explicitChannelOwners: new Map(),
+    channels: new Map(),
+    unscopedPeerClusters: [],
+    getChannelState(rawCh) {
+      const ch = normalizeOpenClawChannel(rawCh);
+      if (!ch) return null;
+      let state = this.channels.get(ch);
+      if (!state) {
+        state = { isOpen: false, peerClusters: [] };
+        this.channels.set(ch, state);
+      }
+      return state;
+    },
+    registerChannelPeer(rawCh, tokens) {
+      const state = this.getChannelState(rawCh);
+      if (!state) return;
+      mergeOpenClawPeerClusters(state.peerClusters, tokens);
+    },
+    registerUnscopedPeer(tokens) {
+      mergeOpenClawPeerClusters(this.unscopedPeerClusters, tokens);
+    }
+  };
+
+  if (openclawConfig?.channels && typeof openclawConfig.channels === 'object') {
+    for (const chKey of Object.keys(openclawConfig.channels)) {
+      if (chKey === 'defaults') continue;
+      const norm = normalizeOpenClawChannel(chKey);
+      if (norm && !LOCAL_OPENCLAW_SURFACE_REGEX.test(norm)) {
+        policy.configuredChannels.add(norm);
+      }
+    }
+  }
+
+  const ownerLists = [
+    openclawConfig?.commands?.ownerAllowFrom,
+    openclawConfig?.ownerAllowFrom,
+    openclawConfig?.security?.ownerAllowFrom,
+    openclawConfig?.gateway?.ownerAllowFrom
+  ];
+  for (const list of ownerLists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const spec = parseOpenClawPeerSpec(item, '', policy);
+      if (!spec || spec.wildcard || spec.isLocal || spec.tokens.length === 0) continue;
+      if (spec.channel) {
+        let chOwners = policy.explicitChannelOwners.get(spec.channel);
+        if (!chOwners) {
+          chOwners = new Set();
+          policy.explicitChannelOwners.set(spec.channel, chOwners);
+        }
+        for (const t of spec.tokens) chOwners.add(t);
+      } else {
+        for (const t of spec.tokens) policy.explicitGlobalOwners.add(t);
+      }
+    }
+  }
+
+  if (openclawConfig?.channels && typeof openclawConfig.channels === 'object') {
+    const defaultDmPolicy = typeof openclawConfig.channels.defaults?.dmPolicy === 'string'
+      ? openclawConfig.channels.defaults.dmPolicy.trim().toLowerCase()
+      : '';
+
+    for (const [chKey, chCfg] of Object.entries(openclawConfig.channels)) {
+      if (chKey === 'defaults' || !chCfg || typeof chCfg !== 'object') continue;
+      const ch = normalizeOpenClawChannel(chKey);
+      if (!ch || LOCAL_OPENCLAW_SURFACE_REGEX.test(ch)) continue;
+
+      const blocks = [
+        chCfg,
+        ...(chCfg.accounts && typeof chCfg.accounts === 'object' ? Object.values(chCfg.accounts) : [])
+      ];
+
+      for (const block of blocks) {
+        if (!block || typeof block !== 'object' || block.enabled === false) continue;
+        const dmPol = String(block.dmPolicy || block.dm?.policy || defaultDmPolicy || '').trim().toLowerCase();
+        if (dmPol === 'open') {
+          policy.getChannelState(ch).isOpen = true;
+        }
+        for (const list of [block.allowFrom, block.dm?.allowFrom]) {
+          if (!Array.isArray(list)) continue;
+          for (const item of list) {
+            const spec = parseOpenClawPeerSpec(item, ch, policy);
+            if (!spec || spec.isLocal) continue;
+            if (spec.wildcard) {
+              policy.getChannelState(spec.channel || ch).isOpen = true;
+            } else if (spec.tokens.length > 0) {
+              policy.registerChannelPeer(spec.channel || ch, spec.tokens);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return policy;
+}
+
+function loadOpenClawStoredAllowlists(policy, roots) {
+  const applySpec = (rawVal, fallbackCh) => {
+    const spec = parseOpenClawPeerSpec(rawVal, fallbackCh, policy);
+    if (!spec || spec.isLocal) return;
+    const targetCh = spec.channel || fallbackCh;
+    if (spec.wildcard) {
+      if (targetCh) policy.getChannelState(targetCh).isOpen = true;
+    } else if (spec.tokens.length > 0) {
+      if (targetCh) policy.registerChannelPeer(targetCh, spec.tokens);
+      else policy.registerUnscopedPeer(spec.tokens);
+    }
+  };
+
+  for (const root of roots) {
+    const credsDir = path.join(root, 'credentials');
+    if (statIfAccessible(credsDir)) {
+      try {
+        for (const file of fs.readdirSync(credsDir)) {
+          const m = file.match(/^(.+)-allowFrom\.json$/i);
+          if (!m) continue;
+          const ch = resolveCredentialFileChannel(m[1], policy);
+          if (!ch || LOCAL_OPENCLAW_SURFACE_REGEX.test(ch)) continue;
+          const fullPath = path.join(credsDir, file);
+          if (!isOwnedByCurrentUser(statIfAccessible(fullPath))) continue;
+          try {
+            const parsed = parseJsonLoose(fs.readFileSync(fullPath, 'utf8'));
+            const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.allowFrom) ? parsed.allowFrom : []);
+            for (const item of list) applySpec(item, ch);
+          } catch (e) {
+            checkAccess(e);
+          }
+        }
+      } catch (e) {
+        checkAccess(e);
+      }
+    }
+
+    for (const dbPath of [path.join(root, 'state', 'openclaw.sqlite'), path.join(root, 'openclaw.sqlite')]) {
+      if (!isOwnedByCurrentUser(statIfAccessible(dbPath))) continue;
+      const sqlite = loadSqlite();
+      if (!sqlite) break;
+      try {
+        const db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+        try {
+          const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%allow%'").all();
+          for (const t of tables) {
+            if (
+              !t?.name ||
+              !/^[A-Za-z0-9_]+$/.test(t.name) ||
+              /(?:history|log|event|request|pending)s?$/i.test(t.name) ||
+              /(?:^|_)(?:exec|tool|cmd|command|bin|host|domain|url|ip|path|skill|node|plugin)(?:s|_|$)/i.test(t.name)
+            ) {
+              continue;
+            }
+            const cols = db.prepare(`PRAGMA table_info(${t.name})`)
+              .all()
+              .filter(c => c?.name && /^[A-Za-z0-9_]+$/.test(c.name) && !/blob/i.test(String(c.type || '')))
+              .map(c => c.name);
+            if (cols.length === 0) continue;
+            for (const row of db.prepare(`SELECT ${cols.join(', ')} FROM ${t.name} LIMIT 500`).all()) {
+              if (!row || typeof row !== 'object') continue;
+              const rawCh = row.channel || row.provider || row.surface || '';
+              const ch = isExternalOpenClawChannel(rawCh, policy) ? normalizeOpenClawChannel(rawCh) : '';
+              const candidates = [
+                row.peer_id,
+                row.peerId,
+                row.sender_id,
+                row.senderId,
+                row.user_id,
+                row.userId,
+                row.allow_from,
+                row.allowFrom,
+                ...(ch ? [row.entry, row.value] : [])
+              ];
+              for (const cand of candidates) {
+                if (typeof cand === 'string' && cand.trim().startsWith('[')) {
+                  try {
+                    const arr = parseJsonLoose(cand);
+                    if (Array.isArray(arr)) {
+                      for (const el of arr) applySpec(el, ch);
+                      continue;
+                    }
+                  } catch (e) {}
+                }
+                applySpec(cand, ch);
+              }
+            }
+          }
+        } finally {
+          db.close();
+        }
+      } catch (e) {
+        checkAccess(e);
+      }
+    }
+  }
+}
+
 function isNonHumanOpenClawValue(val) {
   if (!val || typeof val !== 'string') return false;
   if (/(?:^|:)(?:group|channel|room|supergroup)(?::|$)|@g\.us\b/i.test(val)) return true;
@@ -1383,9 +1804,8 @@ function isNonHumanOpenClawRecord(rec) {
   );
 }
 
-function registerNonHumanSessionRecord(rec, nonHumanSessionIds, explicitKey = '') {
-  if (!isNonHumanOpenClawValue(explicitKey) && !isNonHumanOpenClawRecord(rec)) return false;
-  const ids = [
+function collectSessionIdAliases(rec, explicitKey = '') {
+  return [
     explicitKey,
     rec?.id,
     rec?.sessionId,
@@ -1397,24 +1817,335 @@ function registerNonHumanSessionRecord(rec, nonHumanSessionIds, explicitKey = ''
     rec?.key,
     rec?.sessionKey,
     rec?.session_key
-  ];
-  for (const id of ids) {
-    if (typeof id === 'string' && id.trim()) {
-      nonHumanSessionIds.add(id.trim());
-    }
+  ].filter(id => typeof id === 'string' && id.trim()).map(id => id.trim());
+}
+
+function registerNonHumanSessionRecord(rec, nonHumanSessionIds, explicitKey = '') {
+  if (!isNonHumanOpenClawValue(explicitKey) && !isNonHumanOpenClawRecord(rec)) return false;
+  for (const id of collectSessionIdAliases(rec, explicitKey)) {
+    nonHumanSessionIds.add(id);
   }
   return true;
 }
 
-function parseOpenClawEntry(
+function registerOpenClawSessionOwnership(rec, explicitKey, ownerPolicy, sessionDmMap, mainSessionIds) {
+  const aliases = collectSessionIdAliases(rec, explicitKey);
+  if (aliases.length === 0) return;
+
+  const isMainSession = aliases.some(a => /^(?:agent:[^:]+:)?main$/i.test(a) || mainSessionIds.has(a));
+  if (isMainSession) {
+    for (const id of aliases) mainSessionIds.add(id);
+    return;
+  }
+
+  let dmInfo = null;
+  for (const key of [explicitKey, rec?.key, rec?.sessionKey, rec?.session_key]) {
+    dmInfo = parseOpenClawDmSessionKey(key, ownerPolicy);
+    if (dmInfo) break;
+  }
+
+  if (!dmInfo && rec && typeof rec === 'object') {
+    const chatType = String(rec.chatType || rec.chat_type || rec.origin?.chatType || rec.kind || '').trim().toLowerCase();
+    const rawCh = rec.channel || rec.origin?.provider || rec.origin?.surface || rec.deliveryContext?.channel || rec.lastChannel || '';
+    const rawPeer = rec.origin?.from || rec.peerId || rec.peer_id || rec.userId || rec.user_id || rec.senderId || rec.sender_id || rec.deliveryContext?.to || rec.lastTo || '';
+    if ((chatType === 'direct' || chatType === 'dm' || isExternalOpenClawChannel(rawCh, ownerPolicy)) && rawPeer) {
+      const ch = isExternalOpenClawChannel(rawCh, ownerPolicy) ? normalizeOpenClawChannel(rawCh) : '';
+      const spec = parseOpenClawPeerSpec(rawPeer, ch, ownerPolicy);
+      if (spec && !spec.isLocal && !spec.wildcard && spec.tokens.length > 0) {
+        dmInfo = { channel: spec.channel || ch, tokens: spec.tokens };
+      }
+    }
+  }
+
+  if (!dmInfo) return;
+
+  if (dmInfo.channel) {
+    ownerPolicy.registerChannelPeer(dmInfo.channel, dmInfo.tokens);
+  } else {
+    ownerPolicy.registerUnscopedPeer(dmInfo.tokens);
+  }
+
+  for (const id of aliases) {
+    sessionDmMap.set(id, dmInfo);
+  }
+}
+
+const LEADING_OPENCLAW_META_BLOCK_REGEX = /^([A-Za-z][^\r\n:()]{0,48})\s*\((?:untrusted[^)\r\n]*|for context|metadata,\s*do not treat as instructions[^)\r\n]*)\):[ \t]*\r?\n(?:(`{3,}|~{3,})[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n\2|(\{[\s\S]*?\r?\n\}))[ \t]*\r?\n*/;
+
+const KNOWN_OPENCLAW_META_HEADER_REGEX = /^(?:conversation info|sender|replied message|thread starter|forwarded message(?: context)?|chat (?:history|messages) since (?:your )?last reply)\b/i;
+
+const LEADING_OPENCLAW_BRACKET_ENV_REGEX = /^\[(Google Chat|[A-Za-z][A-Za-z0-9_-]{1,24})(?:\s+([^\r\n\]]*?))?\s+\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2})[^\r\n\]]*\]/i;
+
+function extractOpenClawTurnOrigin(entry, rawText, sessionCandidates, sessionDmMap, mainSessionIds, ownerPolicy) {
+  let isGroup = false;
+  let isLocalSurface = false;
+  let hasExternalEnvelope = false;
+  let channel = '';
+  const idTokens = [];
+  const handleTokens = [];
+
+  const addIdSpec = (val, fallbackCh = '') => {
+    const spec = parseOpenClawPeerSpec(val, fallbackCh || channel, ownerPolicy);
+    if (!spec || spec.wildcard) return;
+    if (spec.isLocal) {
+      isLocalSurface = true;
+      return;
+    }
+    if (!channel && spec.channel) channel = spec.channel;
+    for (const t of spec.tokens) idTokens.push(t);
+  };
+
+  const addHandleSpec = (val, fallbackCh = '') => {
+    const spec = parseOpenClawPeerSpec(val, fallbackCh || channel, ownerPolicy);
+    if (!spec || spec.wildcard) return;
+    if (spec.isLocal) {
+      isLocalSurface = true;
+      return;
+    }
+    if (!channel && spec.channel) channel = spec.channel;
+    for (const t of spec.tokens) {
+      if (!/^[+\d][\d\s().-]*$/.test(t)) {
+        handleTokens.push(t);
+      }
+    }
+  };
+
+  const prov = entry?.message?.provenance || entry?.provenance;
+  const senderObj = entry?.message?.sender || entry?.sender;
+
+  for (const rawCh of [prov?.sourceChannel, entry?.message?.channel, entry?.channel, entry?.source]) {
+    if (typeof rawCh !== 'string' || !rawCh.trim()) continue;
+    if (LOCAL_OPENCLAW_SURFACE_REGEX.test(rawCh.trim())) {
+      isLocalSurface = true;
+    } else if (isExternalOpenClawChannel(rawCh, ownerPolicy)) {
+      if (!channel) channel = normalizeOpenClawChannel(rawCh);
+      hasExternalEnvelope = true;
+    }
+  }
+
+  if (typeof prov?.sourceSessionKey === 'string') {
+    const provDm = parseOpenClawDmSessionKey(prov.sourceSessionKey, ownerPolicy);
+    if (provDm) {
+      hasExternalEnvelope = true;
+      if (!channel && provDm.channel) channel = provDm.channel;
+      for (const t of provDm.tokens) idTokens.push(t);
+    }
+  }
+
+  if (senderObj && typeof senderObj === 'object') {
+    if (typeof senderObj.id === 'string' && LOCAL_OPENCLAW_SURFACE_REGEX.test(senderObj.id.trim())) {
+      isLocalSurface = true;
+    } else {
+      const beforeCount = idTokens.length + handleTokens.length;
+      addIdSpec(senderObj.id, channel);
+      addIdSpec(senderObj.e164, channel);
+      addHandleSpec(senderObj.username, channel);
+      addHandleSpec(senderObj.tag, channel);
+      if (idTokens.length + handleTokens.length === beforeCount && typeof senderObj.label === 'string') {
+        const lbl = senderObj.label.trim();
+        if (LOCAL_OPENCLAW_SURFACE_REGEX.test(lbl) && !senderObj.id) {
+          isLocalSurface = true;
+        } else if (lbl.startsWith('+')) {
+          addIdSpec(lbl, channel);
+        } else if (/^(?:@|\w+:)/.test(lbl)) {
+          addHandleSpec(lbl, channel);
+        }
+      }
+      if (idTokens.length + handleTokens.length > beforeCount || senderObj.id) hasExternalEnvelope = true;
+    }
+  }
+
+  addIdSpec(prov?.sourceSenderId ?? prov?.senderId, channel);
+
+  if (typeof rawText === 'string' && rawText) {
+    let cursor = rawText.replace(/^\s+/, '');
+    if (/^System(?: \([^)]+\))?:/i.test(cursor)) {
+      const inboundTurnMatch = cursor.match(
+        /^(?:[^\r\n]*(?:Conversation info|Sender|Replied message|Thread starter)\s*\(untrusted|\[Replying to |\[Audio\]|\[media attached:|\[[A-Za-z][^\r\n\]]*\s\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2})[^\r\n\]]*\])/im
+      );
+      if (inboundTurnMatch && inboundTurnMatch.index !== undefined) {
+        cursor = cursor.slice(inboundTurnMatch.index);
+      }
+    }
+
+    let seenConvInfo = false;
+    let seenSender = false;
+    let seenStructuredMeta = false;
+
+    for (let blockIdx = 0; blockIdx < 6; blockIdx++) {
+      const m = cursor.match(LEADING_OPENCLAW_META_BLOCK_REGEX);
+      if (!m) break;
+      const headerLabel = m[1].trim().toLowerCase();
+      if (!KNOWN_OPENCLAW_META_HEADER_REGEX.test(headerLabel)) break;
+
+      const isConvHeader = headerLabel.startsWith('conversation info');
+      const isSenderHeader = headerLabel === 'sender' || headerLabel.startsWith('sender ');
+      if (isConvHeader && (seenConvInfo || seenSender)) break;
+      if (isSenderHeader && seenSender) break;
+
+      const jsonBody = m[3] ?? m[4] ?? '';
+      cursor = cursor.slice(m[0].length).replace(/^\s+/, '');
+      seenStructuredMeta = true;
+      if (isConvHeader) seenConvInfo = true;
+      if (isSenderHeader) seenSender = true;
+
+      if (!isConvHeader && !isSenderHeader) continue;
+
+      const parsed = parseJsonLoose(jsonBody);
+      if (!parsed || typeof parsed !== 'object') continue;
+
+      if (isConvHeader) {
+        if (
+          parsed.is_group_chat === true ||
+          parsed.isGroupChat === true ||
+          /^(?:group|channel|supergroup|room)$/i.test(String(parsed.chat_type || parsed.chatType || ''))
+        ) {
+          isGroup = true;
+        }
+        for (const surf of [parsed.channel, parsed.provider, parsed.surface]) {
+          if (typeof surf !== 'string' || !surf.trim()) continue;
+          if (LOCAL_OPENCLAW_SURFACE_REGEX.test(surf.trim())) {
+            isLocalSurface = true;
+          } else if (isExternalOpenClawChannel(surf, ownerPolicy)) {
+            if (!channel) channel = normalizeOpenClawChannel(surf);
+            hasExternalEnvelope = true;
+          }
+        }
+        const convSender = parsed.sender_id ?? parsed.senderId ?? parsed.from;
+        if (convSender !== undefined && convSender !== null) {
+          const before = idTokens.length;
+          addIdSpec(convSender, channel);
+          if (idTokens.length > before) hasExternalEnvelope = true;
+        }
+      } else if (isSenderHeader) {
+        const rawSenderId = typeof parsed.id === 'string' ? parsed.id.trim() : '';
+        if (rawSenderId && LOCAL_OPENCLAW_SURFACE_REGEX.test(rawSenderId)) {
+          isLocalSurface = true;
+        } else if (!rawSenderId && typeof parsed.label === 'string' && LOCAL_OPENCLAW_SURFACE_REGEX.test(parsed.label.trim())) {
+          isLocalSurface = true;
+        } else {
+          const before = idTokens.length + handleTokens.length;
+          addIdSpec(parsed.id, channel);
+          addIdSpec(parsed.e164, channel);
+          addHandleSpec(parsed.username, channel);
+          addHandleSpec(parsed.tag, channel);
+          if (idTokens.length + handleTokens.length === before && typeof parsed.label === 'string') {
+            const lbl = parsed.label.trim();
+            if (lbl.startsWith('+')) addIdSpec(lbl, channel);
+            else if (/^(?:@|\w+:)/.test(lbl)) addHandleSpec(lbl, channel);
+          }
+          if (idTokens.length + handleTokens.length > before || rawSenderId) {
+            hasExternalEnvelope = true;
+          }
+        }
+      }
+    }
+
+    if (!seenStructuredMeta) {
+      const bracketMatch = cursor.match(LEADING_OPENCLAW_BRACKET_ENV_REGEX);
+      if (bracketMatch) {
+        const hdrSurface = bracketMatch[1].trim();
+        const hdrMeta = bracketMatch[2] || '';
+        if (LOCAL_OPENCLAW_SURFACE_REGEX.test(hdrSurface)) {
+          isLocalSurface = true;
+        } else if (isExternalOpenClawChannel(hdrSurface, ownerPolicy)) {
+          if (!channel) channel = normalizeOpenClawChannel(hdrSurface);
+          hasExternalEnvelope = true;
+          const idMatches = [...hdrMeta.matchAll(/\bid:([^\s\])]+)/gi)];
+          if (idMatches.length > 0) {
+            addIdSpec(idMatches[idMatches.length - 1][1], channel);
+          } else {
+            const phoneMatches = [...hdrMeta.matchAll(/(?:^|[\s(])(\+\d{7,15})\b/g)];
+            if (phoneMatches.length > 0) addIdSpec(phoneMatches[phoneMatches.length - 1][1], channel);
+            const handleMatches = [...hdrMeta.matchAll(/(?:^|[\s(])@([A-Za-z0-9_.-]+)/g)];
+            if (handleMatches.length > 0) addHandleSpec(handleMatches[handleMatches.length - 1][1], channel);
+          }
+        }
+      }
+    }
+  }
+
+  for (const sid of sessionCandidates) {
+    if (mainSessionIds.has(sid)) continue;
+    const dmInfo = sessionDmMap.get(sid) || parseOpenClawDmSessionKey(sid, ownerPolicy);
+    if (dmInfo) {
+      hasExternalEnvelope = true;
+      if (!channel && dmInfo.channel) channel = dmInfo.channel;
+      for (const t of dmInfo.tokens) idTokens.push(t);
+    }
+  }
+
+  const uniqueIdTokens = [...new Set(idTokens)];
+  const uniqueTokens = [...new Set([...uniqueIdTokens, ...handleTokens])];
+  const isLocalOperator = isLocalSurface && !hasExternalEnvelope && !channel;
+
+  return {
+    isGroup,
+    isLocalOperator,
+    hasExternalEnvelope,
+    channel,
+    idTokens: uniqueIdTokens,
+    senderTokens: uniqueTokens
+  };
+}
+
+function isVerifiedOpenClawOwnerTurn(turnOrigin, ownerPolicy, hasAnySharedOrOpenChannel) {
+  if (!turnOrigin || turnOrigin.isGroup) return false;
+  if (turnOrigin.isLocalOperator) return true;
+
+  const { channel, idTokens, senderTokens, hasExternalEnvelope } = turnOrigin;
+  const isExternal = Boolean(
+    hasExternalEnvelope ||
+    (channel && isExternalOpenClawChannel(channel, ownerPolicy))
+  );
+  if (!isExternal) return true;
+
+  const hasExplicitOwners = ownerPolicy.explicitGlobalOwners.size > 0 || ownerPolicy.explicitChannelOwners.size > 0;
+  if (hasExplicitOwners) {
+    if (senderTokens.length === 0) return false;
+    const totalExternalChannels = new Set([
+      ...ownerPolicy.configuredChannels,
+      ...ownerPolicy.channels.keys()
+    ]).size;
+    const isCrossChannelAmbiguous = hasAnySharedOrOpenChannel && totalExternalChannels > 1;
+    const globalCandidateTokens = isCrossChannelAmbiguous ? idTokens : senderTokens;
+    if (globalCandidateTokens.some(t => ownerPolicy.explicitGlobalOwners.has(t))) return true;
+    if (channel) {
+      const chOwners = ownerPolicy.explicitChannelOwners.get(channel);
+      return Boolean(chOwners && senderTokens.some(t => chOwners.has(t)));
+    }
+    const unscopedCandidateTokens = isCrossChannelAmbiguous ? idTokens : senderTokens;
+    for (const chOwners of ownerPolicy.explicitChannelOwners.values()) {
+      if (unscopedCandidateTokens.some(t => chOwners.has(t))) return true;
+    }
+    return false;
+  }
+
+  if (!channel) {
+    return !hasAnySharedOrOpenChannel && ownerPolicy.unscopedPeerClusters.length <= 1;
+  }
+
+  const chState = ownerPolicy.channels.get(channel);
+  if (chState && (chState.isOpen || chState.peerClusters.length > 1)) {
+    return false;
+  }
+
+  if (senderTokens.length === 0 && hasAnySharedOrOpenChannel) {
+    return false;
+  }
+
+  return true;
+}
+
+function stageOpenClawEntry(
   entry,
   fallbackTs,
   now,
-  messages,
-  subjectNames,
-  automationMeta,
-  nonHumanSessionIds = new Set(),
-  anonymized = false,
+  stagedTurns,
+  nonHumanSessionIds,
+  sessionDmMap,
+  mainSessionIds,
+  ownerPolicy,
   rowSessionId = ''
 ) {
   if (!entry || entry.type !== 'message' || entry.message?.role !== 'user') return;
@@ -1425,7 +2156,7 @@ function parseOpenClawEntry(
     entry.session_id,
     entry.sessionKey,
     entry.session_key
-  ].filter(v => typeof v === 'string' && v.trim());
+  ].filter(v => typeof v === 'string' && v.trim()).map(v => v.trim());
 
   for (const sid of sessionCandidates) {
     if (nonHumanSessionIds.has(sid) || isNonHumanOpenClawValue(sid)) {
@@ -1464,12 +2195,11 @@ function parseOpenClawEntry(
 
   const rawTs = entry.message.timestamp || entry.timestamp;
   const ts = parseTimestamp(rawTs, fallbackTs);
+  if (!messageContent) return;
 
+  const origin = extractOpenClawTurnOrigin(entry, messageContent, sessionCandidates, sessionDmMap, mainSessionIds, ownerPolicy);
   if (ts > 0 && now - ts <= TWENTY_FOUR_HOURS) {
-    const cleaned = cleanUserText(messageContent, subjectNames, automationMeta, anonymized);
-    if (cleaned) {
-      messages.push({ timestamp: ts, text: cleaned });
-    }
+    stagedTurns.push({ ts, messageContent, origin });
   }
 }
 
@@ -1487,9 +2217,12 @@ function decodeTranscriptRowPayload(row) {
   return '';
 }
 
-function collectOpenClawAgentMessages(agentDir, now, subjectNames, automationMeta, anonymized, messages) {
+function collectOpenClawAgentMessages(agentDir, now, ownerPolicy, stagedTurns) {
   const nonHumanSessionIds = new Set();
+  const mainSessionIds = new Set();
+  const sessionDmMap = new Map();
   const sessionsDir = path.join(agentDir, 'sessions');
+  let hasSessionIndex = false;
 
   if (statIfAccessible(sessionsDir)) {
     try {
@@ -1500,8 +2233,11 @@ function collectOpenClawAgentMessages(agentDir, now, subjectNames, automationMet
         try {
           const idx = parseJsonLoose(fs.readFileSync(idxPath, 'utf8'));
           if (idx && typeof idx === 'object') {
+            hasSessionIndex = true;
             for (const [k, v] of Object.entries(idx)) {
-              registerNonHumanSessionRecord(v, nonHumanSessionIds, k);
+              if (!registerNonHumanSessionRecord(v, nonHumanSessionIds, k)) {
+                registerOpenClawSessionOwnership(v, k, ownerPolicy, sessionDmMap, mainSessionIds);
+              }
             }
           }
         } catch (e) {
@@ -1517,7 +2253,7 @@ function collectOpenClawAgentMessages(agentDir, now, subjectNames, automationMet
     path.join(agentDir, 'agent', 'openclaw-agent.sqlite'),
     path.join(agentDir, 'openclaw-agent.sqlite')
   ];
-  const sqlitePath = sqliteCandidates.find(p => Boolean(statIfAccessible(p))) || '';
+  const sqlitePath = sqliteCandidates.find(p => isOwnedByCurrentUser(statIfAccessible(p))) || '';
   const sqliteStats = sqlitePath ? statIfAccessible(sqlitePath) : null;
 
   if (sqliteStats) {
@@ -1543,11 +2279,19 @@ function collectOpenClawAgentMessages(agentDir, now, subjectNames, automationMet
               const sRows = db.prepare(`SELECT ${sCols.join(', ')} FROM ${st.name}`).all();
               for (const sRow of sRows) {
                 const rowKey = sRow.session_key || sRow.sessionKey || sRow.key || '';
-                registerNonHumanSessionRecord(sRow, nonHumanSessionIds, rowKey);
+                let isNonHuman = registerNonHumanSessionRecord(sRow, nonHumanSessionIds, rowKey);
+                if (!isNonHuman) {
+                  registerOpenClawSessionOwnership(sRow, rowKey, ownerPolicy, sessionDmMap, mainSessionIds);
+                }
                 for (const val of Object.values(sRow)) {
                   if (typeof val === 'string' && val.trim().startsWith('{')) {
                     try {
-                      registerNonHumanSessionRecord(parseJsonLoose(val), nonHumanSessionIds, rowKey);
+                      const parsedSub = parseJsonLoose(val);
+                      if (registerNonHumanSessionRecord(parsedSub, nonHumanSessionIds, rowKey)) {
+                        isNonHuman = true;
+                      } else if (!isNonHuman) {
+                        registerOpenClawSessionOwnership(parsedSub, rowKey, ownerPolicy, sessionDmMap, mainSessionIds);
+                      }
                     } catch (e) {}
                   }
                 }
@@ -1628,7 +2372,9 @@ function collectOpenClawAgentMessages(agentDir, now, subjectNames, automationMet
                 try {
                   const entry = JSON.parse(rawJson);
                   if (entry?.type === 'session') {
-                    registerNonHumanSessionRecord(entry, nonHumanSessionIds, rowSessionId);
+                    if (!registerNonHumanSessionRecord(entry, nonHumanSessionIds, rowSessionId)) {
+                      registerOpenClawSessionOwnership(entry, rowSessionId, ownerPolicy, sessionDmMap, mainSessionIds);
+                    }
                   } else if (entry?.type === 'message' && entry.message?.role === 'user') {
                     const rowTs = tsCol ? parseTimestamp(row[tsCol], 0) : 0;
                     parsedEvents.push({ entry, rowSessionId, rowTs });
@@ -1637,15 +2383,15 @@ function collectOpenClawAgentMessages(agentDir, now, subjectNames, automationMet
               }
 
               for (const { entry, rowSessionId, rowTs } of parsedEvents) {
-                parseOpenClawEntry(
+                stageOpenClawEntry(
                   entry,
                   rowTs,
                   now,
-                  messages,
-                  subjectNames,
-                  automationMeta,
+                  stagedTurns,
                   nonHumanSessionIds,
-                  anonymized,
+                  sessionDmMap,
+                  mainSessionIds,
+                  ownerPolicy,
                   rowSessionId
                 );
               }
@@ -1676,8 +2422,13 @@ function collectOpenClawAgentMessages(agentDir, now, subjectNames, automationMet
 
     const filePath = path.join(sessionsDir, file);
     const stats = statIfAccessible(filePath);
-    if (!stats) continue;
-    if (now - stats.mtimeMs > TWENTY_FOUR_HOURS) continue;
+    if (!isOwnedByCurrentUser(stats)) continue;
+
+    const isStaleFile = now - stats.mtimeMs > TWENTY_FOUR_HOURS;
+    if (isStaleFile) {
+      registerOpenClawSessionOwnership(null, baseId, ownerPolicy, sessionDmMap, mainSessionIds);
+      if (hasSessionIndex) continue;
+    }
 
     let lastEntryTs = 0;
     forEachJsonlLine(filePath, line => {
@@ -1691,21 +2442,25 @@ function collectOpenClawAgentMessages(agentDir, now, subjectNames, automationMet
           if (registerNonHumanSessionRecord(entry, nonHumanSessionIds, baseId)) {
             return false;
           }
-          return true;
+          registerOpenClawSessionOwnership(entry, baseId, ownerPolicy, sessionDmMap, mainSessionIds);
+          return !isStaleFile;
         }
-        parseOpenClawEntry(
+        if (isStaleFile) {
+          return false;
+        }
+        stageOpenClawEntry(
           entry,
           lastEntryTs || stats.mtimeMs,
           now,
-          messages,
-          subjectNames,
-          automationMeta,
+          stagedTurns,
           nonHumanSessionIds,
-          anonymized,
+          sessionDmMap,
+          mainSessionIds,
+          ownerPolicy,
           baseId
         );
       } catch (e) {}
-      return true;
+      return !isStaleFile;
     });
   }
 }
@@ -1714,6 +2469,9 @@ function collectOpenClawMessages(homeDir, now, subjectNames, automationMeta, ano
   const messages = [];
   const { baseDir, stateDir } = resolveOpenClawPaths(homeDir);
   const roots = new Set([stateDir, baseDir].filter(Boolean));
+  const openclawConfig = automationMeta?.openclawConfig ?? readOpenClawConfig(homeDir);
+  const ownerPolicy = buildOpenClawOwnerPolicy(openclawConfig);
+  const stagedTurns = [];
   const seenAgentDirs = new Set();
 
   const registerAgentCandidate = candidate => {
@@ -1724,7 +2482,7 @@ function collectOpenClawMessages(homeDir, now, subjectNames, automationMeta, ano
     } catch (e) {}
     if (seenAgentDirs.has(resolved)) return;
     seenAgentDirs.add(resolved);
-    collectOpenClawAgentMessages(candidate, now, subjectNames, automationMeta, anonymized, messages);
+    collectOpenClawAgentMessages(candidate, now, ownerPolicy, stagedTurns);
   };
 
   for (const root of roots) {
@@ -1745,7 +2503,6 @@ function collectOpenClawMessages(homeDir, now, subjectNames, automationMeta, ano
     }
   }
 
-  const openclawConfig = readOpenClawConfig(homeDir);
   if (Array.isArray(openclawConfig?.agents?.list)) {
     for (const agent of openclawConfig.agents.list) {
       if (typeof agent?.agentDir === 'string' && agent.agentDir.trim()) {
@@ -1753,6 +2510,77 @@ function collectOpenClawMessages(homeDir, now, subjectNames, automationMeta, ano
         const parent = path.basename(expanded) === 'agent' ? path.dirname(expanded) : expanded;
         registerAgentCandidate(parent);
       }
+    }
+  }
+
+  if (stagedTurns.length === 0) return messages;
+
+  const hasExplicitOwners = ownerPolicy.explicitGlobalOwners.size > 0 || ownerPolicy.explicitChannelOwners.size > 0;
+  const hasExternalStagedTurns = stagedTurns.some(
+    t => !t.origin?.isLocalOperator && !t.origin?.isGroup && (t.origin?.hasExternalEnvelope || t.origin?.channel)
+  );
+  if (!hasExplicitOwners && hasExternalStagedTurns) {
+    loadOpenClawStoredAllowlists(ownerPolicy, roots);
+  }
+
+  const hasPreExistingSharedOrOpenChannel =
+    ownerPolicy.unscopedPeerClusters.length > 1 ||
+    [...ownerPolicy.channels.values()].some(s => s.isOpen || s.peerClusters.length > 1);
+
+  for (const turn of stagedTurns) {
+    const orig = turn.origin;
+    if (!orig || orig.isGroup || orig.isLocalOperator || orig.senderTokens.length === 0) continue;
+
+    if (!orig.channel && orig.hasExternalEnvelope) {
+      const lookupTokens = hasPreExistingSharedOrOpenChannel ? orig.idTokens : orig.senderTokens;
+      if (lookupTokens.length === 0) continue;
+      const matchedChannels = [];
+      for (const [ch, state] of ownerPolicy.channels.entries()) {
+        const matchesCluster = state.peerClusters.some(cluster => lookupTokens.some(tok => cluster.has(tok)));
+        if (matchesCluster) matchedChannels.push(ch);
+      }
+      if (matchedChannels.length === 1) {
+        orig.channel = matchedChannels[0];
+      } else if (matchedChannels.length > 1) {
+        const risky = matchedChannels.find(ch => {
+          const s = ownerPolicy.channels.get(ch);
+          return s && (s.isOpen || s.peerClusters.length > 1);
+        });
+        orig.channel = risky || matchedChannels[0];
+      }
+    }
+  }
+
+  for (const turn of stagedTurns) {
+    const orig = turn.origin;
+    if (!orig || orig.isGroup || orig.isLocalOperator || orig.senderTokens.length === 0) continue;
+    if (orig.channel) {
+      const chState = ownerPolicy.channels.get(orig.channel);
+      const regTokens = chState && chState.isOpen ? orig.idTokens : orig.senderTokens;
+      if (regTokens.length > 0) ownerPolicy.registerChannelPeer(orig.channel, regTokens);
+    } else if (orig.hasExternalEnvelope) {
+      const regTokens = hasPreExistingSharedOrOpenChannel && orig.idTokens.length > 0 ? orig.idTokens : orig.senderTokens;
+      ownerPolicy.registerUnscopedPeer(regTokens);
+    }
+  }
+
+  let hasAnySharedOrOpenChannel = ownerPolicy.unscopedPeerClusters.length > 1;
+  if (!hasAnySharedOrOpenChannel) {
+    for (const state of ownerPolicy.channels.values()) {
+      if (state.isOpen || state.peerClusters.length > 1) {
+        hasAnySharedOrOpenChannel = true;
+        break;
+      }
+    }
+  }
+
+  for (const turn of stagedTurns) {
+    if (!isVerifiedOpenClawOwnerTurn(turn.origin, ownerPolicy, hasAnySharedOrOpenChannel)) {
+      continue;
+    }
+    const cleaned = cleanUserText(turn.messageContent, subjectNames, automationMeta, anonymized);
+    if (cleaned) {
+      messages.push({ timestamp: turn.ts, text: cleaned });
     }
   }
 
@@ -1788,7 +2616,7 @@ function collectClaudeCodeMessages(homeDir, now, subjectNames, automationMeta, a
     for (const file of files) {
       const filePath = path.join(projectPath, file);
       const stats = statIfAccessible(filePath);
-      if (!stats) continue;
+      if (!isOwnedByCurrentUser(stats)) continue;
       if (now - stats.mtimeMs > TWENTY_FOUR_HOURS) continue;
 
       let lastEntryTs = 0;
@@ -1817,7 +2645,10 @@ function collectClaudeCodeMessages(homeDir, now, subjectNames, automationMeta, a
           if (entry.teamName && entry.agentName && String(entry.agentName).toLowerCase() !== 'lead') {
             return true;
           }
-          if (typeof entry.entrypoint === 'string' && /^(?:sdk|mcp|hook|cron|scheduled|ci|github)/i.test(entry.entrypoint)) {
+          if (
+            typeof entry.entrypoint === 'string' &&
+            /^(?:sdk|mcp|hook|cron|scheduled|ci|github|remote_cowork|headless|automation|bot|daemon|worker|action|webhook)/i.test(entry.entrypoint)
+          ) {
             return true;
           }
 
@@ -1939,7 +2770,7 @@ function collectCodexMessages(homeDir, now, subjectNames, automationMeta, anonym
     if (threadId && codexNonHumanThreadIds.has(threadId)) continue;
 
     const stats = statIfAccessible(filePath);
-    if (!stats) continue;
+    if (!isOwnedByCurrentUser(stats)) continue;
     if (now - stats.mtimeMs > TWENTY_FOUR_HOURS) continue;
 
     let seenHumanSessionMeta = false;
@@ -2089,6 +2920,9 @@ function commitLensRepo() {
           return;
         } catch (firstPushErr) {
           if (!ensureLensUpstreamAttached(savedScopeRaw)) {
+            console.error(
+              `LENS_GIT_SYNC_WARNING: Local ~/.lens commit saved, but remote sync with '${remote}' failed (check network/sandbox access or Git credentials).`
+            );
             return;
           }
         }
@@ -2099,6 +2933,9 @@ function commitLensRepo() {
     try {
       runLensGit(['fetch', '--quiet', remote], { stdio: 'ignore', timeout: 15000 });
     } catch (fetchErr) {
+      console.error(
+        `LENS_GIT_SYNC_WARNING: Local ~/.lens commit saved, but remote fetch from '${remote}' failed (check network/sandbox access or Git credentials).`
+      );
       return;
     }
 
@@ -2138,6 +2975,7 @@ function commitLensRepo() {
     try {
       runLensGit(['push'], { stdio: 'ignore', timeout: 15000 });
     } catch (pushRaceErr) {
+      let pushedOnRetry = false;
       try {
         runLensGit(['fetch', '--quiet', remote], { stdio: 'ignore', timeout: 15000 });
         const retryUpstream = getLensUpstreamSha();
@@ -2147,9 +2985,17 @@ function commitLensRepo() {
             if (savedScopeRaw) writeFileIfChanged(scopePath, savedScopeRaw);
             ensureLensGitignore();
             runLensGit(['push'], { stdio: 'ignore', timeout: 15000 });
+            pushedOnRetry = true;
+          } else {
+            return;
           }
         }
       } catch (retryErr) {}
+      if (!pushedOnRetry) {
+        console.error(
+          `LENS_GIT_SYNC_WARNING: Local ~/.lens commit saved, but remote push to '${remote}' failed (check network/sandbox access or Git credentials).`
+        );
+      }
     }
   } catch (err) {
     checkAccess(err);
@@ -2181,7 +3027,7 @@ function distillation() {
   const homeDir = HOME_DIR || '';
   const now = Date.now();
   const subjectNames = getSubjectNameTokens();
-  const automationMeta = collectAutomationMetadata(homeDir);
+  const automationMeta = collectAutomationMetadata(homeDir, enabledSources);
 
   const rawMessages = [
     ...(enabledSources.has('antigravity') ? collectAntigravityMessages(homeDir, now, subjectNames, automationMeta, anonymized) : []),

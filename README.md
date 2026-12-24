@@ -107,14 +107,16 @@ How nightly distillation (`0 3 * * *` by default, shifted by `distillation.offse
 * **Claude Code & OpenAI Codex CLI (`"runner": "claude"` or `"codex"`):** Terminal CLIs only run while a session is open and have no background daemon, so you have three ways to evolve `~/.lens/`:
   1. **Shared harvesting (automatic):** If you also run OpenClaw or Antigravity on the same machine, their overnight jobs automatically harvest your CLI sessions too.
   2. **On demand in chat:** Say *"Distill my LENS"* or *"Focus my LENS"* during any CLI session.
-  3. **System `crontab` (optional):** If you only use a terminal CLI and want unattended 3:00 AM distillation, add the preflight check to `crontab -e` so a model only runs when `distillation.js` outputs `DISTILLATION_READY`:
+  3. **System `crontab` (optional):** If you only use a terminal CLI and want unattended 3:00 AM distillation, add a `PATH` line (so `cron` can locate `node`, `git`, and your CLI binary) plus the preflight check to `crontab -e` so a model only wakes when `distillation.js` outputs `DISTILLATION_READY`:
      * **Claude Code:**
        ```bash
-       0 3 * * * node /abs/path/to/lens/scripts/distillation.js | grep -q DISTILLATION_READY && claude -p "Read /abs/path/to/lens/prompts/distillation.md and follow it strictly." --add-dir "$HOME/.lens" --add-dir "/abs/path/to/lens" --allowedTools "Read,Edit,Write,Bash"
+       PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin
+       0 3 * * * node /abs/path/to/lens/scripts/distillation.js | grep -q DISTILLATION_READY && claude -p "DISTILLATION_READY: Read /abs/path/to/lens/prompts/distillation.md and follow it strictly (skip Step 0)." --add-dir "$HOME/.lens" --add-dir "/abs/path/to/lens" --allowedTools "Read,Edit,Write,Bash"
        ```
      * **OpenAI Codex CLI:**
        ```bash
-       0 3 * * * node /abs/path/to/lens/scripts/distillation.js | grep -q DISTILLATION_READY && codex exec --full-auto --add-dir "$HOME/.lens" --add-dir "/abs/path/to/lens" "Read /abs/path/to/lens/prompts/distillation.md and follow it strictly."
+       PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin
+       0 3 * * * node /abs/path/to/lens/scripts/distillation.js | grep -q DISTILLATION_READY && codex exec --sandbox workspace-write --skip-git-repo-check --add-dir "$HOME/.lens" --add-dir "/abs/path/to/lens" "DISTILLATION_READY: Read /abs/path/to/lens/prompts/distillation.md and follow it strictly (skip Step 0)."
        ```
 
 ### 3. Syncing Across Machines (Optional)
@@ -126,13 +128,13 @@ git clone <your-private-lens-repo-url> ~/.lens
 node lens/scripts/bootstrap.js
 ```
 
-Set `"push": true` in `~/.lens/SCOPE.json` on each machine you want synced (and set `"interview.runner": "none"` on secondary machines if you only want one device asking calibration questions). Only your distilled identity files (`AXIOM.yaml`, `ETHOS.yaml`, `MODUS.yaml`, and `README.md`) are tracked in Git. `SCOPE.json` and `TRACE.txt` stay local on each machine so different devices can run their own tools and schedules independently. Before each run, LENS pulls the latest remote updates, and if two machines ever run distillation at the same hour, the trailing machine automatically shifts its local `distillation.offset` by an hour so future runs stay out of each other's way.
+Set `"push": true` in `~/.lens/SCOPE.json` on each machine you want synced (and set `"interview.runner": "none"` on secondary machines if you only want one device asking calibration questions). Only your distilled identity files (`AXIOM.yaml`, `ETHOS.yaml`, `MODUS.yaml`, and `README.md`) are tracked in Git. `SCOPE.json` and `TRACE.txt` stay local on each machine so different devices can run their own tools and schedules independently. Before each run, LENS pulls the latest remote updates, and if two machines ever run distillation at the same hour, the trailing machine automatically shifts its local `distillation.offset` by an hour so future runs stay out of each other's way. If two machines ever make conflicting edits to the exact same YAML lines, rebase aborts cleanly and reports the affected files instead of discarding changes.
 
 ## Privacy & Security
 
 Because `~/.lens/` lives in your home directory outside the skill repository, upgrading or reinstalling the skill never touches your personal data. Even when `~/.lens/` is backed by Git, your raw `TRACE.txt` buffer and local `SCOPE.json` settings are never committed, and remote Git sync only runs if you explicitly opt in with `"push": true`.
 
-* **Configurable source scoping:** `distillation.sources` in `~/.lens/SCOPE.json` (`["antigravity", "claude", "codex", "openclaw"]` by default) lets you control which local AI platforms `distillation.js` harvests from (uninstalled tools are skipped automatically).
+* **Configurable source scoping:** `distillation.sources` in `~/.lens/SCOPE.json` (`["antigravity", "claude", "codex", "openclaw"]` by default) lets you control which local AI platforms `distillation.js` harvests from (uninstalled tools are skipped automatically, and OpenClaw harvesting automatically excludes non-owner direct messages on shared or open bots).
 * **Opt out any message with `#private`:** Any chat message containing `#private` is skipped entirely before `TRACE.txt` is written.
 * **Automatic secret scrubbing:** `distillation.js` strips URLs, API keys, private keys, passwords, SSNs, bank numbers, and IP addresses before a model ever reads `TRACE.txt`. Setting `"anonymize": true` in `~/.lens/SCOPE.json` also scrubs emails, phone numbers, street addresses, dates of birth, and social handles.
 * **Public draft redlines:** `resolve-protocol.md` blocks sensitive `AXIOM` data (biometrics, exact addresses, financial details, and medical context) from ever leaking into external or public-facing drafts.

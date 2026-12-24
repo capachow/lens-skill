@@ -21,7 +21,7 @@ Edit `~/.lens/SCOPE.json` to change how LENS harvests, schedules, and calibrates
 ```json
 {
   "meta": {
-    "version": "2.3.0",
+    "version": "2.3.1",
     "installed": "2026-02-07",
     "anonymize": false,
     "push": false
@@ -48,7 +48,7 @@ Edit `~/.lens/SCOPE.json` to change how LENS harvests, schedules, and calibrates
 
 * **`meta.version` & `meta.installed`**: Tracks your active LENS version and original `YYYY-MM-DD` install date (`SCOPE.json` updates automatically across upgrades while preserving your install date and settings).
 * **`meta.anonymize`** (`false` by default): URLs, API keys, private keys, passwords, SSNs, card/bank numbers, and IPs are always scrubbed before saving `~/.lens/TRACE.txt`. Set `"anonymize": true` to also strip emails, phone numbers, street addresses, dates of birth, and social handles.
-* **`meta.push`** (`false` by default): If `~/.lens/` is a Git repository, `--commit` always commits distilled identity changes locally. Set `"push": true` to automatically pull remote changes before reading and push updates to your private remote after each commit.
+* **`meta.push`** (`false` by default): If `~/.lens/` is a Git repository, `--commit` always commits distilled identity changes locally. Set `"push": true` to automatically pull remote changes before reading and push updates to your private remote after each commit (if conflicting edits touch the same lines across machines, rebase aborts cleanly and reports the affected files rather than overwriting either change).
 * **`interview.phase` & `interview.questions`**: `questions` counts down remaining calibration questions across `onboarding` (`15`, 2x daily) and `stabilizing` (`22`, 1x daily) before switching to `habitual` (`"questions": true`, 1x weekly).
 * **`interview.runner` & `distillation.runner`**: Controls which platform runs the recurring background schedule on this machine (`"antigravity"`, `"claude"`, `"codex"`, `"openclaw"`, or `"none"` to disable that schedule). Auto-detected on initial bootstrap so multiple installed tools on the same machine never run duplicate jobs.
 * **`interview.model` & `distillation.model`**: Set to `"default"` so each platform uses its active default model, or set a specific model identifier to override scheduled runs.

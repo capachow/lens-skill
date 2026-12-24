@@ -48,7 +48,7 @@ export function loadSqlite() {
 
 export function checkAccess(err) {
   if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-    console.error(`LENS_ACCESS_DENIED: Permission denied accessing ${err.path || LENS_DIR}. Re-run outside the workspace sandbox or grant access to ~/.lens.`);
+    console.error(`LENS_ACCESS_DENIED: Permission denied accessing ${err.path || LENS_DIR}. Grant scoped access to ~/.lens through your platform's permission mechanism and retry.`);
     process.exit(1);
   }
 }
@@ -954,19 +954,30 @@ export function rebaseOntoUpstream(upstreamSha) {
     runLensGit(['rebase', upstreamSha], { stdio: 'ignore', timeout: 15000 });
     return true;
   } catch (rebaseErr) {
+    let conflictedFiles = [];
+    try {
+      conflictedFiles = runLensGit(['diff', '--name-only', '--diff-filter=U'], { timeout: 3000 })
+        .split(/\r?\n/)
+        .map(f => f.trim())
+        .filter(Boolean);
+    } catch (diffErr) {}
+
     try {
       runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
     } catch (abortErr) {}
 
+    let localSha = '';
     try {
-      runLensGit(['rebase', '-X', 'theirs', upstreamSha], { stdio: 'ignore', timeout: 15000 });
-      return true;
-    } catch (fallbackErr) {
-      try {
-        runLensGit(['rebase', '--abort'], { stdio: 'ignore', timeout: 5000 });
-      } catch (abortErr2) {}
-      return false;
-    }
+      localSha = runLensGit(['rev-parse', '--short', 'HEAD'], { timeout: 3000 }).trim();
+    } catch (headErr) {}
+
+    const shortUpstream = typeof upstreamSha === 'string' && upstreamSha ? upstreamSha.slice(0, 7) : 'upstream';
+    const refsDetail = localSha ? ` (local ${localSha} vs upstream ${shortUpstream})` : ` (upstream ${shortUpstream})`;
+    const filesDetail = conflictedFiles.length > 0 ? ` in ${conflictedFiles.join(', ')}` : '';
+    console.error(
+      `LENS_GIT_CONFLICT: Aborted rebase${refsDetail} to preserve conflicting identity changes${filesDetail}. Resolve conflicts in ${LENS_DIR} before remote sync resumes.`
+    );
+    return false;
   }
 }
 
